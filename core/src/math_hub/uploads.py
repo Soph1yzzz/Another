@@ -72,19 +72,50 @@ def append_artifact_chunk(svc, *, actor_id, session_id, upload_id, offset, conte
     data = content.encode("utf-8")
     if not 1 <= len(data) <= MAX_CHUNK:
         raise ValueError("Chunk exceeds byte limit or is empty")
-    with svc.db.write_tx() as conn:
-        row = _row(conn,upload_id,actor_id)
+    if not isinstance(upload_id, str) or not upload_id:
+        raise ValueError("Unknown or expired upload")
+
+    def prepare(conn):
+        # Fetch at most the replay range. Never decode an existing binary prefix.
+        row = conn.execute(
+            """SELECT upload_id,artifact_id,expected_bytes,expected_sha256,expires_at,
+                      length(data) AS size,
+                      CASE WHEN length(data)>? THEN substr(data,?,?) END AS prior
+               FROM artifact_uploads WHERE upload_id=? AND actor_id=?""",
+            (offset, min(offset, MAX_BYTES)+1, len(data), upload_id, actor_id),
+        ).fetchone()
+        if row is None or row["expires_at"] <= time.time():
+            raise ValueError("Unknown or expired upload")
         if row["artifact_id"]:
             raise ValueError("Upload already committed")
-        old = row["data"]
-        if offset < len(old):
-            if offset+len(data) <= len(old) and old[offset:offset+len(data)] == data:
-                return _status(row)
-            raise ValueError("Chunk replay conflict")
-        if offset != len(old) or offset+len(data) > (row["expected_bytes"] or MAX_BYTES):
+        size = row["size"]
+        if offset < size:
+            if row["prior"] != data:
+                raise ValueError("Chunk replay conflict")
+        elif offset != size or offset+len(data) > (row["expected_bytes"] or MAX_BYTES):
             raise ValueError("Incorrect offset or upload would overflow")
-        conn.execute("UPDATE artifact_uploads SET data=? WHERE upload_id=?", (old+data,upload_id))
-        return _status(_row(conn,upload_id,actor_id))
+        return row
+
+    if offset > MAX_BYTES:
+        raise ValueError("Incorrect offset or upload would overflow")
+    plans = []
+    with svc.db.prepared_write_tx(
+        prepare, lambda _, plan: plans.append(plan), retries=2,
+        require_prepared=True, conflict="UPLOAD_SNAPSHOT_CHANGED",
+    ) as conn:
+        row = plans[0]
+        if row["expires_at"] <= time.time():
+            raise ValueError("Unknown or expired upload")
+        size = row["size"]
+        if offset == size:
+            conn.execute("UPDATE artifact_uploads SET data=CAST(data || ? AS BLOB) WHERE upload_id=? AND actor_id=?",
+                         (data, upload_id, actor_id))
+            size += len(data)
+        if row["expires_at"] <= time.time():
+            raise ValueError("Unknown or expired upload")
+        return {"upload_id": upload_id, "next_offset": size,
+                "expected_bytes": row["expected_bytes"], "expected_sha256": row["expected_sha256"],
+                "artifact_id": None, "max_chunk_bytes": MAX_CHUNK}
 
 
 def read_artifact_upload(svc, *, actor_id, upload_id):
