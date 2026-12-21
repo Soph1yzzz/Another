@@ -527,7 +527,14 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
         if backend=="wsl" and os.environ.get("MATH_HUB_WSL_CACHE_ADVICE")=="1" and not advice:
             host_after=windows_available_mb()
             if cache_pressure(4096,host_after,1):
-                advice.append(_wsl_cache_advice(cmd,host_after))
+                # Preserve warm pages for a following serial stage under
+                # moderate pressure. Critical pressure keeps full reclamation.
+                from .memory_budget import post_run_reclaim_mb
+                target = post_run_reclaim_mb(host_after, parallel)
+                if target:
+                    advice.append(_wsl_cache_advice(cmd, host_after, target_mb=target, bounded=True))
+                else:
+                    advice.append(_wsl_cache_advice(cmd,host_after))
         result.diagnostics=advice+result.diagnostics
         return result
     except subprocess.TimeoutExpired:
@@ -656,9 +663,9 @@ class TrustedLeanVerifier:
         conn.execute("DELETE FROM verification_retry_state WHERE job_id=?",(job["job_id"],))
         return {"job_id":job["job_id"],"verdict":"STALE","reason":reason}
 
-    def process_next_job(self, *, resource_filter=None, stop_requested=None) -> dict[str, Any] | None:
+    def process_next_job(self, *, resource_filter=None, stop_requested=None, tier_ceiling=None) -> dict[str, Any] | None:
         from . import exclusive_resources
-        if resource_filter not in (None,"normal","exclusive","light"):raise ValueError("Invalid resource filter")
+        predicate = exclusive_resources.selection_filter("verify", resource_filter, tier_ceiling)
         with self.db.write_tx() as conn:
             if stop_requested is not None and stop_requested(): return None
             # One RUNNING lease now executes exactly one sandbox budget stage.
@@ -675,7 +682,7 @@ class TrustedLeanVerifier:
             focus = team.focus(conn)
             _install_tier_hint(conn)
             job = conn.execute(
-                """
+                f"""
                 WITH pending AS (
                     SELECT job_id,row_number() OVER
                         (PARTITION BY requested_by ORDER BY created_at,job_id) AS position
@@ -699,13 +706,7 @@ class TrustedLeanVerifier:
                 LEFT JOIN recent ON recent.requested_by=j.requested_by
                 LEFT JOIN blockers b ON b.claim_id=j.claim_id AND b.version=j.claim_version AND b.claim_hash=j.claim_hash
                 WHERE j.status = 'QUEUED' AND (r.ready_at IS NULL OR r.ready_at<=?)
-                  AND (? IS NULL OR (?='exclusive' AND e.memory_mb IS NOT NULL)
-                       OR (?='normal' AND e.memory_mb IS NULL)
-                       OR (?='light' AND e.memory_mb IS NULL AND
-                           COALESCE(json_extract(CASE WHEN json_valid(r.diagnostics_json)
-                             THEN r.diagnostics_json ELSE '[]' END,'$[#-1].next_memory_mb'),
-                                (SELECT lean_initial_mb(substr(content,1,8193))
-                                 FROM artifacts WHERE artifact_id=j.artifact_id))=4096))
+                  AND ({predicate})
                   AND NOT EXISTS (
                       SELECT 1 FROM lean_prechecks p WHERE p.state='RUNNING'
                       AND p.started_at > (julianday('now')-2440587.5)*86400-600
@@ -740,7 +741,7 @@ class TrustedLeanVerifier:
                            +CASE WHEN j.problem_id=? THEN 60 ELSE 0 END)/86400.0,
                          j.created_at, j.job_id
                 LIMIT 1
-                """,(utc_now(),resource_filter,resource_filter,resource_filter,resource_filter,focus)
+                """,(utc_now(),focus)
             ).fetchone()
             if job is None or not exclusive_resources.can_claim(conn,job["exclusive_mb"] is not None):
                 return None
@@ -853,7 +854,9 @@ class TrustedLeanVerifier:
                     next_index=index+1 if time_retry else index
                     next_memory=higher if memory_retry else memory_mb
                     history[-1]["next_memory_mb"]=next_memory
-                    delay=ADMISSION_DELAY_SECONDS if admission_retry else 5 if transient else 0
+                    from .memory_budget import admission_delay
+                    delay = (admission_delay(entry["admission_waits"], ADMISSION_DELAY_SECONDS)
+                             if admission_retry else 5 if transient else 0)
                     ready=(datetime.now(timezone.utc)+timedelta(seconds=delay)).isoformat()
                     with _retry_state_tx(self.db,sqlite_diagnostics) as conn:
                         current=conn.execute("SELECT status,started_at FROM verification_jobs WHERE job_id=?",(job_dict["job_id"],)).fetchone()

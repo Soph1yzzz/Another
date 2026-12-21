@@ -597,17 +597,37 @@ def get_research_health(svc):
         job_counts={r[0]:r[1] for r in conn.execute("SELECT status,count(*) FROM verification_jobs GROUP BY status")}
         oldest=conn.execute("SELECT min(created_at) FROM verification_jobs WHERE status='QUEUED'").fetchone()[0]
         delayed=conn.execute("SELECT count(*) FROM verification_retry_state r JOIN verification_jobs j ON j.job_id=r.job_id WHERE j.status='QUEUED' AND r.ready_at>?",(utc_now(),)).fetchone()[0]
+        from .memory_budget import serial_host_floor_mb
         tiers={}
+        blocked={}
+        def note_wait(kind, tier, waits, ready):
+            if tier not in (4096, 8192, 12288, 16384):
+                return
+            row = blocked.setdefault(f"{kind}_{tier}", dict(
+                jobs=0, max_waits=0, next_probe_not_before=ready,
+                serial_host_floor_mb=serial_host_floor_mb(tier) if tier >= 8192 else 2048))
+            row["jobs"] += 1
+            row["max_waits"] = max(row["max_waits"], waits)
+            row["next_probe_not_before"] = min(row["next_probe_not_before"], ready)
+
         admission_waiting=0
-        for row in conn.execute("SELECT diagnostics_json,j.status FROM verification_retry_state r JOIN verification_jobs j ON j.job_id=r.job_id WHERE j.status IN ('QUEUED','RUNNING')"):
+        for row in conn.execute("SELECT diagnostics_json,j.status,r.ready_at FROM verification_retry_state r JOIN verification_jobs j ON j.job_id=r.job_id WHERE j.status IN ('QUEUED','RUNNING')"):
             history=json.loads(row[0])
             last=history[-1] if history else {}
             tier=str(last.get("next_memory_mb",4096))
             tiers[tier]=tiers.get(tier,0)+1
-            admission_waiting+=int(row[1]=="QUEUED" and last.get("resource_kind")=="ADMISSION_WAIT")
+            if row[1]=="QUEUED" and last.get("resource_kind")=="ADMISSION_WAIT":
+                admission_waiting += 1
+                note_wait("verify", last.get("next_memory_mb"), last.get("admission_waits", 0), row[2])
         queue={"job_counts":job_counts,"oldest_queued_at":oldest,"cooldown_count":delayed,"admission_waiting_count":admission_waiting,"retry_memory_tiers_mb":tiers}
         from . import exclusive_resources
         queue["exclusive_resources"]=exclusive_resources.health(conn)
+        from datetime import datetime, timezone
+        for tier, waits, ready in conn.execute("""SELECT r.memory_mb,r.admission_waits,r.ready_at
+                FROM lean_precheck_retry_state r JOIN lean_prechecks p USING(precheck_id)
+                WHERE p.state='QUEUED' AND r.reason='ADMISSION_WAIT'"""):
+            note_wait("precheck", tier, waits, datetime.fromtimestamp(ready, timezone.utc).isoformat())
+        queue["resource_waits"] = blocked
         queue["noncertifying_precheck_counts"]={r[0]:r[1] for r in conn.execute("SELECT state,count(*) FROM lean_prechecks GROUP BY state")}
         return {"counts":counts,"portfolio":discovery.portfolio(conn),"reported_strategy_outcomes":outcomes,"historical_misaligned_targets":conflicts,"unarchived_queue_entries_including_stale":pending,"vote_decisions":stages,"recent_pending_improvement_proposals":proposals,"improvement_proposal_counts":proposal_counts,"recent_improvement_proposals":recent_proposals,"verification_queue":queue,"notice":"Descriptive diagnostics, not productivity or mathematical significance scores; human approval required for harness changes."}
 

@@ -226,9 +226,29 @@ def verify_profile(home=None,*,discard_cache=False,cost=None,advice_mb=None):
         # digested and the full manifest is compared before starting Lean.
         # Locality within each directory, with a bounded set of readers.
         files.sort(key=lambda item:item[0])
+
+        # Amortize executor overhead for small adjacent files. Large files
+        # remain individual work units, with the same two-reader limit.
+        def batches(page):
+            group = []
+            size = 0
+            for item in page:
+                if group and (len(group) >= 16 or size + item[2] > 262144):
+                    yield group
+                    group, size = [], 0
+                group.append(item)
+                size += item[2]
+            if group:
+                yield group
+
+        def hash_batch(group):
+            return [hash_file(item) for item in group]
+
+        from itertools import chain
         with ThreadPoolExecutor(max_workers=2) as pool:
             for first in range(0,len(files),256):
-                for rel,value,stats in pool.map(hash_file,files[first:first+256]):
+                chunks = pool.map(hash_batch, batches(files[first:first+256]))
+                for rel,value,stats in chain.from_iterable(chunks):
                     actual[rel]=value
                     if cost is not None:
                         cost["files"] += 1

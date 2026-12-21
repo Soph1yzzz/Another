@@ -91,8 +91,8 @@ def read_lean_precheck(svc, *, actor_id, precheck_id):
         return result
 
 
-def process_next(db, runner=None, *, resource_filter=None, stop_requested=None):
-    if resource_filter not in (None,"normal","exclusive","light"):raise ValueError("Invalid resource filter")
+def process_next(db, runner=None, *, resource_filter=None, stop_requested=None, tier_ceiling=None):
+    predicate = exclusive_resources.selection_filter("precheck", resource_filter, tier_ceiling)
     from .verifier import _lean_runner_once, _diagnostic_excerpt, _first_memory_tier, _observe_attempt
     runner=runner or _lean_runner_once
     with db.write_tx() as conn:
@@ -117,13 +117,12 @@ def process_next(db, runner=None, *, resource_filter=None, stop_requested=None):
             "AND j.artifact_hash=p.artifact_hash AND j.target_declaration=p.target_declaration "
             "AND j.formal_statement=p.formal_statement AND (j.status='RUNNING' "
             "OR (j.status='QUEUED' AND p.created_at>?))) "
-            "AND (? IS NULL OR (?='exclusive' AND e.memory_mb IS NOT NULL) OR (?='normal' AND e.memory_mb IS NULL) "
-            "OR (?='light' AND e.memory_mb IS NULL AND COALESCE(r.memory_mb,lean_initial_mb(substr(a.content,1,8193)))=4096)) "
+            f"AND ({predicate}) "
             # A real memory-limit attempt yields briefly to already queued work.
             # Resource deferrals do not repeatedly reset the age.
             "ORDER BY CASE WHEN r.reason='MEMORY_LIMIT' THEN min(p.created_at+30,r.ready_at) "
             "ELSE p.created_at END,p.created_at,p.precheck_id LIMIT 1",
-            (MEMORY_TIERS[0],now,now-300,resource_filter,resource_filter,resource_filter,resource_filter)).fetchone()
+            (MEMORY_TIERS[0],now,now-300)).fetchone()
         if not row or not exclusive_resources.can_claim(conn,row["exclusive_mb"] is not None):
             return None
         if stop_requested is not None and stop_requested(): return None
@@ -151,7 +150,8 @@ def process_next(db, runner=None, *, resource_filter=None, stop_requested=None):
         if res.resource_kind=="ADMISSION_WAIT":
             waits+=1
             if waits<MAX_ADMISSION_WAITS:
-                retry=(memory,waits,time.time()+ADMISSION_DELAY_SECONDS,"ADMISSION_WAIT")
+                from .memory_budget import admission_delay
+                retry=(memory,waits,time.time()+admission_delay(waits, ADMISSION_DELAY_SECONDS),"ADMISSION_WAIT")
         elif res.resource_kind=="MEMORY_LIMIT":
             higher=next_memory_tier(memory) if row["exclusive_mb"] is None else None
             if higher is not None:

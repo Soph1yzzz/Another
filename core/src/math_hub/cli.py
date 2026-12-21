@@ -187,20 +187,22 @@ def main() -> None:
             from .exclusive_resources import SerialScheduler, AdaptiveScheduler, has_pending_stages
             scheduler = SerialScheduler() if args.parallel == 1 else AdaptiveScheduler()
             from .queue_observe import deferred
-            def guarded(call):
+            def guarded(call, kind):
                 def run(**kw):
-                    if args.parallel == 1 and heavy_paused():
-                        deferred(db,"light_only")
-                        if kw.get("resource_filter") == "exclusive":
-                            return None
-                        kw["resource_filter"] = "light"
-                    return None if stopping() else call(stop_requested=stopping,**kw)
+                    if stopping():
+                        return None
+                    ceiling = serial_tier_ceiling() if args.parallel == 1 else None
+                    if not lane_pending(db, kind, kw.get("resource_filter"), ceiling):
+                        return None
+                    return None if stopping() else call(
+                        stop_requested=stopping, tier_ceiling=ceiling, **kw)
                 return run
             print(f"[trusted-lean4-verifier] watching {db.db_path} (poll={args.poll}s)...", flush=True)
             from .auto_lean import Intake
             intake = Intake(svc, grace_seconds=30)
             from .wal_maintenance import keep_wal
-            from .io_pressure import monitor, disk_busy, heavy_paused
+            from .io_pressure import monitor, disk_busy, serial_tier_ceiling
+            from .exclusive_resources import lane_pending
             with keep_wal(db) as verifier_active, monitor(db):
                 while drain is None or not drain.exists():
                     if not stopping():
@@ -216,7 +218,8 @@ def main() -> None:
                         continue
                     verifier_active.set()
                     try:
-                        result = scheduler.step(guarded(verifier.process_next_job), guarded(lambda **kw: process_next(db, **kw)))
+                        result = scheduler.step(guarded(verifier.process_next_job, "verify"),
+                                                guarded(lambda **kw: process_next(db, **kw), "precheck"))
                     finally:
                         verifier_active.clear()
                     results = (result if args.parallel == 2 else ([] if result is None else [result]))

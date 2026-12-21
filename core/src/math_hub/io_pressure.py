@@ -26,14 +26,22 @@ def defer_heavy(seconds=30, *, memory_mb=8192, minimum_mb=0):
     _heavy_after=time.monotonic()+seconds
 
 
-def heavy_paused():
-    # Non-blocking: poll actual Windows headroom while allowing genuinely
-    # small work. A fresh probe still passes both host and guest admission.
+def serial_tier_ceiling():
+    """A short-lived selection hint, never permission to launch a job."""
     if time.monotonic() >= _heavy_after:
-        return False
-    from .memory_budget import windows_admission, windows_available_mb
+        return None
+    from .memory_budget import windows_admission, windows_available_mb, serial_host_floor_mb
     available = windows_available_mb()
-    return not windows_admission(_paused_mb, available) or available < _paused_floor
+    if windows_admission(_paused_mb, available) and available >= _paused_floor:
+        return None
+    for tier in (12288, 8192):
+        if tier < _paused_mb and available is not None and available >= serial_host_floor_mb(tier):
+            return tier
+    return 4096
+
+
+def heavy_paused():
+    return serial_tier_ceiling() is not None
 
 
 def recent_io_pressure():
@@ -91,7 +99,9 @@ def _monitor(stop,folder):
                     row[key]=round(v.value*scale,3)
             row.setdefault("wsl_mb",None)  # absent counter is not a zero sample
             _record(row)
-            row.update(disk_defer=disk_busy(),heavy_defer=heavy_paused())
+            ceiling = serial_tier_ceiling()
+            row.update(disk_defer=disk_busy(), heavy_defer=ceiling is not None,
+                       serial_ceiling_mb=ceiling)
             try:
                 from . import observe
                 if folder == observe.ROOT/"resources":

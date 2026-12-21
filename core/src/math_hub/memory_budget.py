@@ -21,9 +21,15 @@ MEMORY_TIERS=(4096,8192,12288)
 EXCLUSIVE_MEMORY_TIERS=(8192,12288,16384)
 CACHE_ADVICE_COOLDOWN_SECONDS=60
 ADMISSION_DELAY_SECONDS=30
-# A single 600-second-budget stage may occupy the slot for ~51 minutes.
-# Allow one hour of admission deferral without consuming a proof attempt.
+# Bound the number of resource probes separately from actual proof attempts.
 MAX_ADMISSION_WAITS=120
+
+
+def admission_delay(waits, base=ADMISSION_DELAY_SECONDS):
+    """Spread repeated resource probes, retaining a bounded recovery delay."""
+    return base * (1 if waits <= 3 else 2 if waits <= 8 else 4)
+
+
 HOST_CACHE_PRESSURE_MB=3072
 GUEST_CACHE_MIN_MB=1024
 
@@ -192,6 +198,14 @@ def serial_host_floor_mb(memory_mb):
     validate_memory_tier(memory_mb)
     extra = 4608 if memory_mb >= 12288 else 0
     return max(windows_floor_mb(memory_mb), memory_mb + 2048 + extra)
+
+
+def post_run_reclaim_mb(available_mb, parallel):
+    """Aim for the host pressure threshold plus headroom, never grant RAM."""
+    if (parallel == 1 and type(available_mb) is int
+            and windows_floor_mb(4096) <= available_mb < HOST_CACHE_PRESSURE_MB):
+        return HOST_CACHE_PRESSURE_MB + CACHE_HEADROOM_MB - available_mb
+    return None
 
 
 def bounded_reclaim_mb(memory_mb, available_mb):
