@@ -7,6 +7,15 @@ import { lstat, open, realpath, unlink } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
+// Match Python's sorted compact JSON, including ASCII escapes, after HTTP annotations.
+export function catalogDigest(tools) {
+  const sorted = JSON.stringify(tools, (_, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(k => [k,value[k]])) : value);
+  const ascii = sorted.replace(/[^ -~]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4,'0'));
+  return createHash('sha256').update(ascii).digest('hex');
+}
+
 // Volatile, authenticated operator diagnostics only. Never store args, results,
 // backend messages, stacks or caller identifiers. Not a transaction journal.
 export function createCallTrace() {

@@ -1,6 +1,6 @@
 import http from 'node:http';
-import { createCallTrace, createTransportTrace } from './call_trace.mjs';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { catalogDigest, createCallTrace, createTransportTrace } from './call_trace.mjs';
+import { timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
@@ -45,14 +45,6 @@ async function health(res) {
   return json(res,backend==='unavailable'?503:200,{ok:backend!=='unavailable',version:HUB_VERSION,backend});
 }
 
-// Match Python's sorted compact JSON, including ASCII escapes, after HTTP annotations.
-function catalogDigest(tools) {
-  const sorted = JSON.stringify(tools, (_, value) =>
-    value && typeof value === 'object' && !Array.isArray(value)
-      ? Object.fromEntries(Object.keys(value).sort().map(k => [k,value[k]])) : value);
-  const ascii = sorted.replace(/[^ -~]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4,'0'));
-  return createHash('sha256').update(ascii).digest('hex');
-}
 const tokens = new Map([...actors].map(actor => [actor, readFileSync(resolve(tokenDir,`${actor}.http.token`), 'utf8').trim()]));
 if ([...tokens.values()].some(t => !/^[a-f0-9]{64}$/.test(t))) throw new Error('Invalid HTTP credentials');
 
