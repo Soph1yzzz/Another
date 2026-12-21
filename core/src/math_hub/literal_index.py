@@ -101,6 +101,10 @@ def candidates(conn, sql, params, query, folder=None):
         tick=time.perf_counter()
         coverage = _coverage(path, identity)
         search_stage("coverage",tick,count=len(coverage))
+        # A broad posting list is more expensive than the ordered direct
+        # page. This changes only the plan, never which rows are accepted.
+        if cap > 256 and len(hits) >= 256 and 2 * len(hits) >= len(coverage):
+            return sql, params
         tick=time.perf_counter()
         if _identity(path) != identity or path.is_symlink():
             return sql, params

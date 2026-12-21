@@ -16,8 +16,8 @@ def test_large_candidate_pages_and_direct_search(hub, tmp_path, monkeypatch):
         fields = [r[1] for r in conn.execute("PRAGMA table_info(artifacts)")]
         row = dict(conn.execute("SELECT * FROM artifacts LIMIT 1").fetchone())
         from hashlib import sha256
-        for i in range(540):
-            body = f"Needle 17 row {i}"
+        for i in range(1200):
+            body = f"Needle 17 row {i}" if i < 540 else f"filler row {i}"
             row.update(artifact_id=f"test_{i:04}", problem_id=pids[i % 2], title="row",
                        content=body, content_hash=sha256(body.encode()).hexdigest())
             conn.execute("INSERT INTO artifacts VALUES (" + ",".join("?" for _ in fields) + ")",
@@ -40,7 +40,7 @@ def test_large_candidate_pages_and_direct_search(hub, tmp_path, monkeypatch):
 
     monkeypatch.setattr(literal_index, "candidates", compare)
     for pid in (*pids, None):
-        for q in ("needle", "17"):
+        for q in ("needle", "17", "row"):
             for offset in (0, 7, 268, 539):
                 result = another.search_research_knowledge(hub, query=q, problem_id=pid, limit=7, offset=offset)
                 assert result["results"] == expected.pop()
