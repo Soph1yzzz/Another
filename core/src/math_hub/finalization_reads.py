@@ -28,7 +28,9 @@ def select_attempts(result, attempt_id, attempt_offset, attempt_limit):
 def summarize_archives(svc, conn, rows, _archive_status):
     cache={}
     result=[]
+    from .snapshot_reads import check_budget
     for r in rows:
+        check_budget()
         item=_archive_status(svc,conn,r["archive_id"],trusted_cache=cache)
         if "attempts" in item:
             attempts=item["attempts"]

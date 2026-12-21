@@ -574,7 +574,7 @@ def list_finalization_queue(svc,problem_id=None,limit=100,offset=0):
         raise ValueError("offset must be a nonnegative integer")
     with svc.db.read_tx() as conn:
         _finalization_reads.prepare_listing(conn)
-        with snapshot_reads.read_scope(conn):
+        with snapshot_reads.read_budget(conn), snapshot_reads.read_scope(conn):
             return _queue_page(svc, conn, problem_id, limit, offset)
 
 

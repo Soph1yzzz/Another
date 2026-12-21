@@ -5,8 +5,38 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
+import time
+
+
+_plan_end = ContextVar("literal_plan_end", default=None)
+
+
+@contextmanager
+def planning_until(deadline):
+    token = _plan_end.set(deadline)
+    try:
+        yield
+    finally:
+        _plan_end.reset(token)
+
+
+def _expired():
+    end = _plan_end.get()
+    return end is not None and time.monotonic() >= end
+
+
+def _check_time():
+    if _expired():
+        raise TimeoutError("Use direct search")
+
+
+def _index_reader(path):
+    index = sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1", uri=True)
+    index.set_progress_handler(_expired, 1000)
+    return closing(index)
 
 
 def digest(path):
@@ -44,7 +74,15 @@ def build(source, destination):
 
 @lru_cache(maxsize=4)
 def _valid(path,identity):
-    return digest(path)==path.stem
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        while True:
+            _check_time()
+            chunk = stream.read(256 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest() == path.stem
 
 
 def _identity(path):
@@ -56,7 +94,7 @@ def _identity(path):
 def _coverage(path, identity):
     # Bound derived memory. Missing rows, including those beyond this window,
     # are never excluded. The next query must see the same verified generation.
-    with closing(sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1", uri=True)) as index:
+    with _index_reader(path) as index:
         return {aid: (rid, sha) for rid, aid, sha in index.execute(
             "SELECT id,aid,sha FROM covered ORDER BY id LIMIT 20000")}
 
@@ -83,6 +121,7 @@ def candidates(conn, sql, params, query, folder=None):
         identity = _identity(path)
         if path.is_symlink() or not _valid(path, identity):
             return sql, params
+        _check_time()
         search_stage("lookup",tick)
         tick=time.perf_counter()
         terms = " AND ".join('"'+s.lower()+'"' for s in pieces[:12])
@@ -91,7 +130,7 @@ def candidates(conn, sql, params, query, folder=None):
         # Legacy pages can bind larger candidate sets as one JSON array.
         # Retain the original threshold for arbitrary SQL callers.
         cap = 2049 if sql.startswith("WITH knowledge AS (") else 256
-        with closing(sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1", uri=True)) as index:
+        with _index_reader(path) as index:
             hits = {r[0] for r in index.execute(
                 "SELECT rowid FROM grams WHERE grams MATCH ? LIMIT ?", (terms,cap))}
         search_stage("index",tick,count=len(hits))
@@ -116,6 +155,7 @@ def candidates(conn, sql, params, query, folder=None):
         # actual search. A stale snapshot cannot hide changed or new content.
         possible = []
         for aid, sha in conn.execute("SELECT artifact_id,content_hash " + source):
+            _check_time()
             covered = coverage.get(aid)
             if covered is None or covered[0] in hits or covered[1] != sha:
                 possible.append(aid)

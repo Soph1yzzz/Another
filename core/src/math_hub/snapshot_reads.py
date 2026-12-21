@@ -1,6 +1,54 @@
 """Bounded raw SQLite row reuse within one query-only transaction."""
 from contextlib import contextmanager
 from contextvars import ContextVar
+import sqlite3
+import time
+
+from .models import ConflictError
+
+
+_deadline = ContextVar("queue_read_deadline", default=None)
+
+
+class _Expired(Exception):
+    pass
+
+
+def check_budget():
+    deadline = _deadline.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _Expired()
+
+
+@contextmanager
+def read_budget(conn, deadline=None):
+    """Bound speculative work only. Remove the handler before a write or rollback."""
+    if deadline is None:
+        deadline = time.monotonic() + 35
+        message = "QUEUE_READ_BUDGET: request a smaller page"
+    else:
+        message = "NEXT_PREPARE_BUDGET: no new assignment"
+
+    def expired():
+        return time.monotonic() >= deadline
+
+    if expired():
+        raise ConflictError(message)
+    conn.set_progress_handler(expired, 2000)
+    token = _deadline.set(deadline)
+    try:
+        yield
+        if expired():
+            raise ConflictError(message)
+    except _Expired as exc:
+        raise ConflictError(message) from exc
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT and expired():
+            raise ConflictError(message) from exc
+        raise
+    finally:
+        _deadline.reset(token)
+        conn.set_progress_handler(None, 0)
 
 
 # Only raw SQLite rows from a single read-only preparation or listing.
@@ -19,6 +67,7 @@ def read_scope(conn):
 
 
 def row(conn, sql, args):
+    check_budget()
     scope = next_rows.get()
     if scope is None or scope[0] is not conn:
         return conn.execute(sql, args).fetchone()

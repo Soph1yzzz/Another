@@ -19,6 +19,7 @@ INSTRUCTIONS += " v2.8 Research portfolio: " + discovery.INSTRUCTION + " Use get
 from .snapshot_reads import (
     next_rows as _next_rows,
     read_scope as _read_scope,
+    read_budget, check_budget,
     row as _row,
 )
 
@@ -135,12 +136,23 @@ def request_lane_review(svc, *, claim_id, artifact_id, expected_target_hash, dis
         # Keep the original assignment for electorate membership; dispatch can move it.
         return {"target_hash":h,"status":"QUEUED","next_action":"next_research_problem"}
 
-def _queue_entries(svc,conn,*,include_archived=True,target_cache=None,revision_cache=None):
+def _queue_entries(svc,conn,*,include_archived=True,target_cache=None,revision_cache=None,page=None):
     if include_archived:
         sql="SELECT q.*, (SELECT min(a.archive_id) FROM research_archives a WHERE a.target_hash=q.target_hash) AS joined_archive FROM lane_queue q"
     else:
         sql="SELECT q.*, NULL AS joined_archive FROM lane_queue q WHERE NOT EXISTS (SELECT 1 FROM research_archives a WHERE a.target_hash=q.target_hash)"
-    for row in conn.execute(sql+" ORDER BY q.created_at,q.target_hash"):
+    args = ()
+    if page is not None:
+        problem, size, start = page
+        if problem is not None:
+            sql += " WHERE q.problem_id=?"
+            args = (problem,)
+        args += (size, start)
+    sql += " ORDER BY q.created_at,q.target_hash"
+    if page is not None:
+        sql += " LIMIT ? OFFSET ?"
+    for row in conn.execute(sql, args):
+        check_budget()
         q=dict(row)
         archived=q.pop("joined_archive")
         if archived:
@@ -158,8 +170,11 @@ def _queue_entries(svc,conn,*,include_archived=True,target_cache=None,revision_c
 
 def list_lane_queue(svc, problem_id=None, limit=100, offset=0):
     with svc.db.read_tx() as conn:
-        rows=[q for q,_ in _queue_entries(svc,conn) if problem_id is None or q["problem_id"]==problem_id]
-        return rows[max(0,offset):max(0,offset)+max(1,min(200,limit))]
+        # Every row yields one item, including stale and archived targets.
+        conn.execute("PRAGMA query_only=ON")
+        page = (problem_id, max(1, min(200, limit)), min(2**63-1, max(0, offset)))
+        with read_budget(conn), _read_scope(conn):
+            return [q for q, _ in _queue_entries(svc, conn, page=page, revision_cache={})]
 
 def archive_research(svc, *, claim_id, artifact_id, expected_target_hash, review_id, disposition, actor_id, session_id):
     if disposition not in ("PROOF_CANDIDATE","STALLED"):
@@ -299,7 +314,7 @@ def next_research_problem(svc, *, actor_id, session_id, context="off", known_sna
     prepared_archives = None
     deadline = time.monotonic()+35
     def prepare(conn):
-        with _read_scope(conn):
+        with read_budget(conn, deadline), _read_scope(conn):
             return _next_preparation.scan(
                 svc, conn, actor_id, deadline,
                 queue_entries=_queue_entries, pending_review=_pending_review,

@@ -353,7 +353,9 @@ def search_research_knowledge(svc, *, query, problem_id=None, limit=20, offset=0
             try:
                 from .tx_observe import search_stage
                 tick=time.perf_counter()
-                fast,values=literal_index.candidates(conn,sql,params,query)
+                # Reserve most of the request for the exact SQL fallback.
+                with literal_index.planning_until(min(deadline, time.monotonic()+4)):
+                    fast,values=literal_index.candidates(conn,sql,params,query)
                 search_stage("plan",tick)
                 search_stage("direct" if fast==sql else "accelerated",tick)
                 if fast == sql:
@@ -628,6 +630,9 @@ def get_research_health(svc):
                 WHERE p.state='QUEUED' AND r.reason='ADMISSION_WAIT'"""):
             note_wait("precheck", tier, waits, datetime.fromtimestamp(ready, timezone.utc).isoformat())
         queue["resource_waits"] = blocked
+        queue["resource_attention"] = sorted(
+            name for name, stats in blocked.items() if stats["max_waits"] >= 8
+        )
         queue["noncertifying_precheck_counts"]={r[0]:r[1] for r in conn.execute("SELECT state,count(*) FROM lean_prechecks GROUP BY state")}
         return {"counts":counts,"portfolio":discovery.portfolio(conn),"reported_strategy_outcomes":outcomes,"historical_misaligned_targets":conflicts,"unarchived_queue_entries_including_stale":pending,"vote_decisions":stages,"recent_pending_improvement_proposals":proposals,"improvement_proposal_counts":proposal_counts,"recent_improvement_proposals":recent_proposals,"verification_queue":queue,"notice":"Descriptive diagnostics, not productivity or mathematical significance scores; human approval required for harness changes."}
 
