@@ -1,5 +1,7 @@
 """Bounded, advisory resource requests. No mathematical authority."""
 from .memory_budget import EXCLUSIVE_MEMORY_TIERS, windows_available_mb
+from .lean_placement import _VERIFY_MB, _PRECHECK_MB, selection_filter
+from .lean_placement import install_tier_hint as _install_tier_hint
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS exclusive_resource_requests (
@@ -97,41 +99,12 @@ def has_pending_stages(db):
               WHERE p.state='RUNNING' OR (p.state='QUEUED' AND (r.ready_at IS NULL OR r.ready_at<=?)))''',(now,epoch)).fetchone()[0])
 
 
-# Both the idle hint and the transactional selector use the same tier.
-# A ceiling filters candidates only. It never changes a retry's assigned RAM.
-_VERIFY_MB = """COALESCE(e.memory_mb,
-    json_extract(CASE WHEN json_valid(r.diagnostics_json)
-        THEN r.diagnostics_json ELSE '[]' END, '$[#-1].next_memory_mb'),
-    (SELECT lean_initial_mb(substr(content,1,8193)) FROM artifacts
-     WHERE artifact_id=j.artifact_id))"""
-_PRECHECK_MB = "COALESCE(e.memory_mb,r.memory_mb,lean_initial_mb(substr(a.content,1,8193)))"
-
-
-def selection_filter(kind, lane, ceiling):
-    if lane not in (None, "normal", "exclusive", "light"):
-        raise ValueError("Invalid resource filter")
-    terms = []
-    if lane == "exclusive":
-        terms.append("e.memory_mb IS NOT NULL")
-    elif lane in ("normal", "light"):
-        terms.append("e.memory_mb IS NULL")
-    if lane == "light":
-        ceiling = 4096
-    if ceiling is not None:
-        if ceiling not in (4096, 8192, 12288):
-            raise ValueError("Invalid selection ceiling")
-        tier = _VERIFY_MB if kind == "verify" else _PRECHECK_MB
-        terms.append(tier + ("=4096" if ceiling == 4096 else "<=" + str(int(ceiling))))
-    return " AND ".join(terms) or "1"
-
-
 def lane_pending(db, kind, lane, ceiling):
     """Avoid acquiring a writer just to find an empty or cooling lane.
 
     A racing submission is seen on the next poll. Always let the real selector
     recover abandoned RUNNING rows. Dependency and ownership checks stay there.
     """
-    from .verifier import _install_tier_hint
     from .db import utc_now
     import time
     predicate = selection_filter(kind, lane, ceiling)

@@ -16,7 +16,6 @@ import shutil
 import sqlite3
 from contextlib import contextmanager
 import subprocess
-import tempfile
 import time
 import threading
 import uuid
@@ -26,6 +25,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .axiom_report import parse_print_axioms
+from . import lean_placement as _placement, verification_retry
+from .lean_placement import _mask_comments
 from .db import HubDatabase, canonical_json, sha256_text, utc_now
 from .models import FormalVerificationStatus
 from .memory_budget import MEMORY_TIERS,validate_memory_tier,next_memory_tier,windows_available_mb,windows_admission,cache_pressure,ADMISSION_DELAY_SECONDS,MAX_ADMISSION_WAITS,CACHE_ADVICE_COOLDOWN_SECONDS
@@ -177,72 +178,18 @@ def require_full_hash_startup():
         raise RuntimeError("Full-hash-only startup refused: "+proc.stderr[-1000:])
 
 
-def _mask_comments(source):
-    if re.search(r"\u00ab[^\u00bb]*(?:/-|--|\x22)[^\u00bb]*\u00bb|\br#+\x22",source): raise ValueError("Ambiguous Lean lexical constructs not allowed by verification policy")
-    out=list(source); i=0; depth=0; quoted=False
-    while i<len(source):
-        if depth:
-            if source.startswith("/-",i): out[i:i+2]="  "; depth+=1; i+=2; continue
-            if source.startswith("-/",i): out[i:i+2]="  "; depth-=1; i+=2; continue
-            if source[i]!="\n":out[i]=" "
-        elif quoted:
-            if source[i]=="\\":i+=2;continue
-            if source[i]=='"':quoted=False
-        elif source[i]=="'" and (i==0 or not (source[i-1].isalnum() or source[i-1] in "_'")):
-            # Lean apostrophe suffixes are identifiers; standalone apostrophes
-            # must be complete character tokens, not string delimiters.
-            j=i+1
-            if j<len(source) and source[j]=="\\":
-                j+=1
-                if j<len(source) and source[j]=="u" and source[j+1:j+2]=="{":
-                    end=source.find("}",j+2)
-                    if end<0:raise ValueError("Invalid Lean character escape")
-                    j=end+1
-                elif j<len(source) and source[j]=="u" and re.fullmatch(r"[0-9a-fA-F]{4}",source[j+1:j+5]):j+=5
-                elif j<len(source) and source[j]=="x":j+=3
-                else:j+=1
-            else:j+=1
-            if j>=len(source) or source[j]!="'":raise ValueError("Ambiguous Lean character literal")
-            i=j+1;continue
-        elif source.startswith('!"',i):raise ValueError("Interpolated Lean strings are not permitted")
-        elif source[i]=='"':quoted=True
-        elif source.startswith("/-",i):out[i:i+2]="  ";depth=1;i+=2;continue
-        elif source.startswith("--",i):
-            while i<len(source) and source[i]!="\n":out[i]=" ";i+=1
-            continue
-        i+=1
-    if depth or quoted:raise ValueError("Unterminated Lean comment or string")
-    return "".join(out)
-
 def _first_memory_tier(source, resource_filter):
-    """A scheduling hint only. Keep the light lane and parallel cap unchanged."""
-    # Placement must never reduce the estimated requirement. The light
-    # selector excludes higher tiers before taking ownership of a job.
-    # Consider only complete import lines at the head of the source. Ambiguous
-    # or truncated input falls back to the ordinary tier escalation path.
-    try:
-        prefix = source[:8192]
-        if len(source) > len(prefix):
-            prefix = prefix.rpartition("\n")[0]
-        for line in _mask_comments(prefix).splitlines():
-            parts = line.split()
-            if not parts:
-                continue
-            if parts[0] != "import":
-                break
-            if "Mathlib" in parts[1:]:
-                return MEMORY_TIERS[1]
-    except ValueError:
-        pass
-    return MEMORY_TIERS[0]
+    """Use the verifier's current lexical policy and memory configuration."""
+    return _placement.initial_memory_tier(
+        source, resource_filter, mask_comments=_mask_comments, tiers=MEMORY_TIERS
+    )
 
 
 def _install_tier_hint(conn):
-    # Bound parsing even on large drafts. Read one extra character to retain
-    # the classifier's incomplete-line rule. Never execute candidate text.
-    conn.create_function("lean_initial_mb", 1,
-        lambda prefix: _first_memory_tier(prefix, None) if isinstance(prefix, str) else 8192,
-        deterministic=True)
+    # Resolve the verifier classifier on each SQLite callback, as before.
+    _placement.install_tier_hint(
+        conn, classify=lambda source, lane: _first_memory_tier(source, lane)
+    )
 
 
 def _observe_attempt(db, kind, ref, ready, started, tick, memory, result, retry):
@@ -620,6 +567,24 @@ def _retry_state_tx(db, diagnostics=None):
                 raise
 
 
+def _record_verification_attempt(job_dict, run_result, budget, memory_mb, history):
+    """Retain the actual stage diagnostics and compress consecutive waits."""
+    admission=run_result.resource_kind=="ADMISSION_WAIT"
+    run_result.diagnostics.append({"stage":"placement",
+        "reason":("exclusive" if job_dict["exclusive_mb"] else "retry" if history
+                  else "mathlib" if memory_mb==8192 else "baseline"),
+        "age_ms":round(1000*(datetime.fromisoformat(job_dict["started_at"])-
+                             datetime.fromisoformat(job_dict["created_at"])).total_seconds())})
+    entry={"budget_seconds":budget,"memory_mb":memory_mb,"exit_code":run_result.exit_code,"timed_out":run_result.timed_out,"unavailable":run_result.unavailable,"resource_kind":run_result.resource_kind,"stages":run_result.diagnostics}
+    # Repeated resource deferrals are compressed, not proof attempts.
+    if admission:
+        entry["admission_waits"]=1
+        if history and history[-1].get("resource_kind")=="ADMISSION_WAIT":
+            entry["admission_waits"]+=history.pop().get("admission_waits",0)
+    history.append(entry)
+    return admission, entry
+
+
 class TrustedLeanVerifier:
     """Trusted verifier worker that processes verification_jobs and signs evidence."""
 
@@ -826,50 +791,24 @@ class TrustedLeanVerifier:
                             run_result.diagnostics.append({"stage":"module_cache_attestation_unavailable"})
                 else:
                     run_result = _lean_runner_once(artifact_dict["content"], job_dict["target_declaration"], budget, job_dict["formal_statement"],**memory_kwargs)
-                admission=run_result.resource_kind=="ADMISSION_WAIT"
-                run_result.diagnostics.append({"stage":"placement",
-                    "reason":("exclusive" if job_dict["exclusive_mb"] else "retry" if history
-                              else "mathlib" if memory_mb==8192 else "baseline"),
-                    "age_ms":round(1000*(datetime.fromisoformat(job_dict["started_at"])-
-                                         datetime.fromisoformat(job_dict["created_at"])).total_seconds())})
-                entry={"budget_seconds":budget,"memory_mb":memory_mb,"exit_code":run_result.exit_code,"timed_out":run_result.timed_out,"unavailable":run_result.unavailable,"resource_kind":run_result.resource_kind,"stages":run_result.diagnostics}
-                # Repeated resource deferrals are compressed, not proof attempts.
-                if admission:
-                    entry["admission_waits"]=1
-                    if history and history[-1].get("resource_kind")=="ADMISSION_WAIT":
-                        entry["admission_waits"]+=history.pop().get("admission_waits",0)
-                history.append(entry)
-                transient=run_result.unavailable and "unshare: sigprocmask unblock failed: Invalid argument" in run_result.stderr and not any(x.get("infra_retry") for x in history)
-                higher=next_memory_tier(memory_mb) if job_dict["exclusive_mb"] is None else None
-                memory_retry=run_result.resource_kind=="MEMORY_LIMIT" and higher is not None
-                time_retry=not admission and not memory_retry and run_result.timed_out and not run_result.unavailable and index+1<len(budgets)
-                admission_retry=admission and sum(x.get("admission_waits",0) for x in history)<MAX_ADMISSION_WAITS
-                retry_reason=("admission" if admission_retry else "memory" if memory_retry else
-                              "sandbox" if transient else "timeout" if time_retry else None)
+                admission, entry = _record_verification_attempt(
+                    job_dict, run_result, budget, memory_mb, history
+                )
+                decision = verification_retry.classify(
+                    job_dict, run_result, history, admission, memory_mb, index, budgets,
+                    next_memory_tier=next_memory_tier, max_admission_waits=MAX_ADMISSION_WAITS,
+                )
+                retry_reason = decision.observation
                 _observe_attempt(self.db,"verify",job_dict["job_id"],job_dict["eligible_at"],
                                  job_dict["started_at"],attempt_tick,memory_mb,run_result,retry_reason)
                 run_result.diagnostics=history
-                if transient or time_retry or memory_retry or admission_retry:
-                    if transient: history[-1]["infra_retry"]=True
-                    next_index=index+1 if time_retry else index
-                    next_memory=higher if memory_retry else memory_mb
-                    history[-1]["next_memory_mb"]=next_memory
-                    from .memory_budget import admission_delay
-                    delay = (admission_delay(entry["admission_waits"], ADMISSION_DELAY_SECONDS)
-                             if admission_retry else 5 if transient else 0)
-                    ready=(datetime.now(timezone.utc)+timedelta(seconds=delay)).isoformat()
-                    with _retry_state_tx(self.db,sqlite_diagnostics) as conn:
-                        current=conn.execute("SELECT status,started_at FROM verification_jobs WHERE job_id=?",(job_dict["job_id"],)).fetchone()
-                        if not current or current["status"]!="RUNNING" or current["started_at"]!=job_dict["started_at"]:
-                            return {"job_id":job_dict["job_id"],"verdict":"STALE","reason":"Job superseded"}
-                        reason=self._stale_reason(conn,job_dict)
-                        if reason:
-                            return self._mark_stale(conn,job_dict,reason)
-                        if sqlite_diagnostics: entry["sqlite_contention"]=sqlite_diagnostics
-                        conn.execute("INSERT INTO verification_retry_state VALUES (?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET next_attempt=excluded.next_attempt,ready_at=excluded.ready_at,diagnostics_json=excluded.diagnostics_json",(job_dict["job_id"],next_index,ready,canonical_json(history)))
-                        conn.execute("UPDATE verification_jobs SET status='QUEUED',started_at=NULL WHERE job_id=?",(job_dict["job_id"],))
-                    return {"job_id":job_dict["job_id"],"verdict":"RETRY_QUEUED","next_budget_seconds":budgets[next_index],"next_memory_mb":next_memory,
-                        "reason":"RESOURCE_ADMISSION" if admission_retry else "MEMORY_LIMIT" if memory_retry else "SANDBOX_TRANSIENT" if transient else "RESOURCE_TIMEOUT"}
+                plan = decision.prepare(
+                    history, entry, index, memory_mb, delay_seconds=ADMISSION_DELAY_SECONDS
+                )
+                if plan is not None:
+                    return self._persist_retry(
+                        job_dict, budgets, history, entry, plan, sqlite_diagnostics
+                    )
             else:
                 run_result = self.runner(artifact_dict["content"], job_dict["target_declaration"], self.timeout_sec)
         except sqlite3.OperationalError as exc:
@@ -915,6 +854,25 @@ class TrustedLeanVerifier:
             toolchain_version=run_result.toolchain_version,
             log_excerpt=log_excerpt,
         )
+
+    def _persist_retry(self, job_dict, budgets, history, entry, plan, sqlite_diagnostics):
+        """Recheck the lease and immutable snapshot before atomically requeueing."""
+        next_index = plan.next_index
+        next_memory = plan.next_memory
+        delay = plan.delay
+        ready=(datetime.now(timezone.utc)+timedelta(seconds=delay)).isoformat()
+        with _retry_state_tx(self.db,sqlite_diagnostics) as conn:
+            current=conn.execute("SELECT status,started_at FROM verification_jobs WHERE job_id=?",(job_dict["job_id"],)).fetchone()
+            if not current or current["status"]!="RUNNING" or current["started_at"]!=job_dict["started_at"]:
+                return {"job_id":job_dict["job_id"],"verdict":"STALE","reason":"Job superseded"}
+            reason=self._stale_reason(conn,job_dict)
+            if reason:
+                return self._mark_stale(conn,job_dict,reason)
+            if sqlite_diagnostics: entry["sqlite_contention"]=sqlite_diagnostics
+            conn.execute("INSERT INTO verification_retry_state VALUES (?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET next_attempt=excluded.next_attempt,ready_at=excluded.ready_at,diagnostics_json=excluded.diagnostics_json",(job_dict["job_id"],next_index,ready,canonical_json(history)))
+            conn.execute("UPDATE verification_jobs SET status='QUEUED',started_at=NULL WHERE job_id=?",(job_dict["job_id"],))
+        return {"job_id":job_dict["job_id"],"verdict":"RETRY_QUEUED","next_budget_seconds":budgets[next_index],"next_memory_mb":next_memory,
+            "reason":plan.reason}
 
     def _finalize_job(
         self,
