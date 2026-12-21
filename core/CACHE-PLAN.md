@@ -8,16 +8,27 @@ For a given target D pages and authenticated file sizes, minimize nominal pages 
 
 The objective is a proxy. The OS can ignore hints, evict other pages, terminate an idle guest or delay returning memory to the host. File coverage is not physical residency. Per-file reload costs, future demand and competing memory are not known, so no claim of globally optimal latency is made.
 
-## Local calibration
+## Serial Windows admission
 
-All sizes below are MiB. The existing Windows threshold for a serial 8192 job is 6144. A 512 margin covers the measured 99th percentile of short downward swings in the 3072 to 6143 range on December 20. It is a tuning choice, never an admission credit.
+All sizes here are MiB. These are minimum **measured host availability** values at launch. Guest admission, exclusive reservations and existing hard limits still apply.
 
-- When availability A is between 3072 and 6143, first advise the deficit to 6656. Re-read the Windows counter. If admission still fails, return the original admission wait. Under continuing pressure the next eligible probe retains legacy full advice. Both cooldowns and the maintenance reservation apply.
-- For an admitted serial 8192 job with cache advice enabled, estimate the warm floor H = max(3328, A - 14336) using the observed full-pass growth and warm floor of this machine. During the full scan, advise max(0,6656-H) MiB only after reading each selected file. This caps steady advice at 3328 MiB. The floor is an empirical estimate in a bounded controller, not an assertion of available memory. The same pages are selected on successive passes rather than cycling through the profile.
-- Unavailable memory measurements never become grants. Critical pressure below 3072 and the other memory tiers retain their previous policy. The normal post-run emergency release still applies. No change to the parallel configuration, WSL settings, service environment or trust profile.
+| Job size | Minimum host availability |
+| --- | ---: |
+| 4096 | 2048 |
+| 8192 | 10240 |
+| 12288 | 18944 |
+| 16384 (exclusive) | 23040 |
+
+The large lanes reserve 2048 for Windows on top of the job size. The two largest also reserve 4608 for cold reads. These margins are conservative tuning choices. They cannot guarantee a runtime minimum or predict what other applications will allocate. A host that cannot meet a threshold can defer a job repeatedly. Monitor admission waits and queue age by tier.
+
+With cache advice enabled, a serial job of 8192 or larger that falls short by up to 2816 can request its shortfall plus 512. The controller samples Windows again before launch. Larger deficits and missing measurements defer the job without a speculative cache flush. The cooldown and maintenance reservation apply. Post-run emergency advice remains available under measured pressure.
+
+## Steady-state advice
+
+For an admitted serial 8192 job with cache advice enabled, estimate the warm floor H = max(3328, A - 14336) using the observed full-pass growth and warm floor of this machine. During the full scan, advise max(0,6656-H) MiB only after reading each selected file. This caps steady advice at 3328 MiB. The floor is an empirical estimate. Successive passes select the same pages.
 
 Monitor actual hash_ms, profile.advice_mb, profile.before/after.read_bytes, guest cache, host available memory, admission waits, and queue age together. Distinguish the first cold pass from repeat passes and compare similar request tiers. If the workload shifts, recalibrate in isolation before rollout. Restore the previous paired code for regressions, never an old research database.
 
 The 2560 MiB pilot observed 5897 MiB of available host memory at the end of the pass. In the one-to-one advice model this gives a zero-advice intercept of 3337 MiB. Rounding this down to a 128 MiB grid gives 3328. The nominal target for 6144+512 is then 3328 MiB. For greater free memory, the growth envelope of 14 GiB rounds up the largest calibrated starting headroom minus the intercept. This is a sizing heuristic. The kernel may retain or discard pages independently. No previous release estimate is used to decide whether verification is authorized.
 
-If the shortfall is at most 512 MiB for a serial 8 GiB verifier, sample Windows every 250 ms, up to 20 times, before starting maintenance. Stop immediately on admission, missing values or larger pressure. This optional delay occupies the serial worker but holds no DB writer or WSL reservation. It trades at most five seconds of scheduled sleeps against an otherwise possible 30-second deferral. Never treat the elapsed wait as admission.
+A short sampling delay near the original 6144 baseline can still occur before the stricter host gate. The 6656 target above only sizes steady-state advice. It never authorizes a launch.
