@@ -86,7 +86,8 @@ def trace_dispatch(meta, name, path):
             if track:
                 # Log a fixed category, never copy exception text.
                 code = str(exc).partition(":")[0] if isinstance(exc, ValueError) or type(exc).__name__=="ConflictError" else ""
-                if code in {"SEARCH_BUDGET_EXCEEDED","VERIFICATION_SNAPSHOT_CHANGED","NEXT_SNAPSHOT_CHANGED",
+                if code in {"SEARCH_BUDGET_EXCEEDED","VERIFICATION_SNAPSHOT_CHANGED","NEXT_SNAPSHOT_CHANGED","ARCHIVE_SNAPSHOT_CHANGED","UPLOAD_SNAPSHOT_CHANGED",
+                            "NEXT_PREPARE_BUDGET","NEXT_LANE_BUDGET",
                             "Upload idempotency conflict","Invalid declaration","Invalid formal statement",
                             "Invalid expected_bytes","Unknown or expired upload","Precheck quota exceeded"}:
                     info["reason"]=code
@@ -134,7 +135,7 @@ class Timed(sqlite3.Connection):
         if info is not None and (self._site == self._op or
                 (self._site,self._op)==("_queue_verification","request_verification")) and self._op in (
                 "request_verification","request_lean_precheck","record_strategy_outcome",
-                "commit_result","propose_claim","reserve_work","next_research_problem",
+                "commit_result","propose_claim","reserve_work","next_research_problem","archive_research","update_claim",
                 "begin_artifact_upload","append_artifact_chunk","seal_artifact_upload"):
             if kind=="BEGIN_WRITE":
                 info["transaction"]="NOT_STARTED" if err else "IN_PROGRESS"
