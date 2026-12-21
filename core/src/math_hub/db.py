@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS lean_precheck_retry_state (
  reason TEXT NOT NULL CHECK(reason IN ('ADMISSION_WAIT','MEMORY_LIMIT'))
 );
 CREATE INDEX IF NOT EXISTS idx_lean_prechecks_ready ON lean_precheck_retry_state(ready_at);
+CREATE INDEX IF NOT EXISTS idx_precheck_actor_state ON lean_prechecks(actor_id,state);
 CREATE INDEX IF NOT EXISTS idx_lean_prechecks_state ON lean_prechecks(state,created_at);
 CREATE TABLE IF NOT EXISTS lane_reviews (
  review_id TEXT PRIMARY KEY, problem_id TEXT NOT NULL REFERENCES problems(problem_id),
@@ -410,6 +411,7 @@ CREATE INDEX IF NOT EXISTS idx_leases_work ON work_leases(work_key, status);
 CREATE INDEX IF NOT EXISTS idx_leases_problem_active_exp ON work_leases(problem_id, status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_leases_recent ON work_leases(problem_id, updated_at DESC)
   WHERE status IN ('ACTIVE', 'EXPIRED');
+CREATE INDEX IF NOT EXISTS idx_vjobs_recent ON verification_jobs(status,finished_at DESC,job_id DESC,requested_by);
 CREATE INDEX IF NOT EXISTS idx_vjobs_status ON verification_jobs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_vjobs_artifact_order ON verification_jobs(claim_id,artifact_id,created_at,status);
 CREATE INDEX IF NOT EXISTS idx_archive_claim_status_order ON research_archives(claim_id,status,archive_id);

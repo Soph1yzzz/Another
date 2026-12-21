@@ -272,7 +272,7 @@ def _observe_attempt(db, kind, ref, ready, started, tick, memory, result, retry)
                 row["placement"]=stage["reason"]
                 row["age_ms"]=stage["age_ms"]
             if stage.get("stage") in ("host_admission","wsl_cache_advice","admission"):
-                for field in ("host_available_mb","guest_available_mb","host_available_before_mb",
+                for field in ("host_available_mb","required_mb","guest_available_mb","host_available_before_mb",
                               "host_available_after_mb","guest_cache_before_mb","guest_cache_after_mb","busy",
                               "target_mb","planned_files","advised_files","advised_bytes","full_fallback","request_to_reply_ms"):
                     if isinstance(stage.get(field),(int,bool)):
@@ -389,7 +389,7 @@ _cache_advice_delay=10
 _partial_unmet_until=0.0
 
 
-def _wsl_cache_advice(cmd,host_before,*,target_mb=None):
+def _wsl_cache_advice(cmd,host_before,*,target_mb=None,bounded=False):
     """Rate limited, local verifier only, and never counted as proof evidence."""
     global _last_cache_advice,_cache_advice_delay,_partial_unmet_until
     if not _cache_advice_lock.acquire(blocking=False):
@@ -404,7 +404,7 @@ def _wsl_cache_advice(cmd,host_before,*,target_mb=None):
             # One bounded try. If Windows has not recovered by the next
             # permitted probe, use the original full-cache maintenance pass.
             from .memory_budget import windows_admission
-            fallback = target_mb is not None and now < _partial_unmet_until
+            fallback = not bounded and target_mb is not None and now < _partial_unmet_until
             request = cmd+["--reclaim-profile-cache"]
             if target_mb is not None and not fallback:
                 request.append(str(target_mb))
@@ -415,7 +415,7 @@ def _wsl_cache_advice(cmd,host_before,*,target_mb=None):
                 _cache_advice_delay=CACHE_ADVICE_COOLDOWN_SECONDS
             host_after=windows_available_mb()
             if result.get("status") in ("ADVISED","PARTIAL_TIMEOUT"):
-                if result.get("target_mb") and not windows_admission(8192,host_after):
+                if not bounded and result.get("target_mb") and not windows_admission(8192,host_after):
                     _partial_unmet_until=time.monotonic()+3*CACHE_ADVICE_COOLDOWN_SECONDS
                 else:
                     _partial_unmet_until=0.0
@@ -461,7 +461,7 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
     if backend == "unavailable":
         return LeanRunResult(127, "", "No supported sandbox; verification refused.", "unavailable", unavailable=True)
     validate_memory_tier(memory_mb)
-    from .memory_budget import configured_parallelism
+    from .memory_budget import configured_parallelism, serial_host_floor_mb, bounded_reclaim_mb
     parallel=configured_parallelism()
     if parallel not in (1,2): raise ValueError("Verifier parallelism must be 1 or 2")
     if memory_mb==16384 and not exclusive:raise ValueError("16 GiB requires explicit exclusive request")
@@ -479,18 +479,27 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
         if os.environ.get("MATH_HUB_WSL_CACHE_ADVICE")=="1":
             available = _settle_headroom(available,memory_mb,parallel)
         discard=os.environ.get("MATH_HUB_WSL_CACHE_ADVICE")=="1" and cache_pressure(memory_mb,available,parallel)
-        if discard:
-            from .memory_budget import selective_advice_mb
-            target=selective_advice_mb(memory_mb,available,parallel)
-            advice.append(_wsl_cache_advice(cmd,available,**({"target_mb":target} if target else {})))
+        guarded = parallel == 1 and memory_mb >= 8192
+        required = serial_host_floor_mb(memory_mb) if guarded else 0
+        if guarded and (available is None or available < required):
+            # Defer distant probes without touching the next job's pages.
+            target = bounded_reclaim_mb(memory_mb, available)
+            if os.environ.get("MATH_HUB_WSL_CACHE_ADVICE") == "1":
+                if target:
+                    advice.append(_wsl_cache_advice(cmd, available, target_mb=target, bounded=True))
+                if advice:
+                    available = windows_available_mb()
+            discard = False
+        elif discard:
+            advice.append(_wsl_cache_advice(cmd,available))
             available=windows_available_mb()
-        if not windows_admission(memory_mb,available) or (parallel==2 and (available is None or available<2048+2*(memory_mb+512))):
+        if not windows_admission(memory_mb,available) or available < required or (parallel==2 and (available is None or available<2048+2*(memory_mb+512))):
             if memory_mb>=8192 and parallel==1:
                 from .io_pressure import defer_heavy
-                defer_heavy(memory_mb=memory_mb)
+                defer_heavy(memory_mb=memory_mb, minimum_mb=required)
             return LeanRunResult(127,"","Verifier admission deferred: insufficient host RAM","unavailable",
                 unavailable=True,resource_kind="ADMISSION_WAIT",
-                diagnostics=advice+[{"stage":"host_admission","memory_mb":memory_mb,"host_available_mb":available}])
+                diagnostics=advice+[{"stage":"host_admission","memory_mb":memory_mb,"host_available_mb":available,"required_mb":required}])
         if memory_mb==8192 and parallel==1:
             # Successful admission ends the prior pressure episode. A later
             # dip must not inherit its fallback to whole-profile eviction.
@@ -674,7 +683,7 @@ class TrustedLeanVerifier:
                 ), recent AS (
                     SELECT requested_by,count(*) AS served FROM
                     (SELECT requested_by FROM verification_jobs
-                     WHERE status='DONE' ORDER BY finished_at DESC LIMIT 4)
+                     WHERE status='DONE' ORDER BY finished_at DESC,job_id DESC LIMIT 4)
                     GROUP BY requested_by
                 ), blockers AS (
                     SELECT dep.claim_id,dep.version,dep.claim_hash,count(DISTINCT dep.job_id) AS waiting_count
@@ -719,7 +728,13 @@ class TrustedLeanVerifier:
                 -- Bound the burst penalty to five minutes. Never reject or
                 -- delete another researcher's work to make space.
                 -- ready_at is only a not-before gate. Preserve age on deferral.
-                ORDER BY julianday(j.created_at)
+                -- After a real timeout yield to work already waiting, for
+                -- at most 30 seconds of rank. Admission waits keep their age.
+                ORDER BY CASE WHEN r.next_attempt>0 AND json_extract(
+                             CASE WHEN json_valid(r.diagnostics_json) THEN r.diagnostics_json ELSE '[]' END,
+                             '$[#-1].timed_out')=1
+                         THEN min(julianday(j.created_at)+30.0/86400,julianday(r.ready_at))
+                         ELSE julianday(j.created_at) END
                          +min(300,90*COALESCE(recent.served,0)+120*(pending.position>3))/86400.0
                          -(min(300,60*COALESCE(b.waiting_count,0))
                            +CASE WHEN j.problem_id=? THEN 60 ELSE 0 END)/86400.0,

@@ -17,8 +17,11 @@ _heavy_after=0
 _paused_mb=8192
 
 
-def defer_heavy(seconds=30, *, memory_mb=8192):
-    global _heavy_after, _paused_mb
+_paused_floor = 0
+
+def defer_heavy(seconds=30, *, memory_mb=8192, minimum_mb=0):
+    global _heavy_after, _paused_mb, _paused_floor
+    _paused_floor = minimum_mb
     _paused_mb=memory_mb
     _heavy_after=time.monotonic()+seconds
 
@@ -29,7 +32,8 @@ def heavy_paused():
     if time.monotonic() >= _heavy_after:
         return False
     from .memory_budget import windows_admission, windows_available_mb
-    return not windows_admission(_paused_mb, windows_available_mb())
+    available = windows_available_mb()
+    return not windows_admission(_paused_mb, available) or available < _paused_floor
 
 
 def recent_io_pressure():

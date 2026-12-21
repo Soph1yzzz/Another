@@ -17,7 +17,7 @@ JOBS = f"""SELECT j.job_id,j.requested_by,j.status,j.created_at,r.ready_at,
         AND parent.claim_hash=d.claim_hash WHERE d.job_id=j.job_id
         AND parent.job_id<>j.job_id AND parent.status IN ('RUNNING','QUEUED')),
  (SELECT count(*) FROM (SELECT requested_by FROM verification_jobs
-        WHERE status='DONE' ORDER BY finished_at DESC LIMIT 4) s WHERE s.requested_by=j.requested_by),
+        WHERE status='DONE' ORDER BY finished_at DESC,job_id DESC LIMIT 4) s WHERE s.requested_by=j.requested_by),
  json_extract(CASE WHEN json_valid(r.diagnostics_json) THEN r.diagnostics_json
         ELSE '[]' END,'$[#-1].next_memory_mb')
  FROM verification_jobs j LEFT JOIN verification_retry_state r USING(job_id)
@@ -84,8 +84,13 @@ def sample(path):
             items=[v for v in row["rows"] if v["kind"]==kind]
             if items or kind=="verify":
                 observe.trace("queue",**{**row,"rows":items,"kind":kind})
+    except sqlite3.Error as exc:
+        code = getattr(exc, "sqlite_errorcode", None)
+        reason = {sqlite3.SQLITE_INTERRUPT:"budget", sqlite3.SQLITE_BUSY:"busy",
+                  sqlite3.SQLITE_LOCKED:"locked"}.get(code,"sqlite")
+        observe.trace("queue_missed", reason=reason)
     except Exception:
-        observe.trace("queue_missed")
+        observe.trace("queue_missed", reason="sample")
 
 
 def selected(db,kind,ident,resource_filter):

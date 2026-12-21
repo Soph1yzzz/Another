@@ -181,3 +181,24 @@ def steady_advice_mb(memory_mb, available_mb, parallel=1):
         return None
     projected = max(WARM_FLOOR_MB, available_mb-COLD_GROWTH_MB)
     return max(0,windows_floor_mb(memory_mb)+CACHE_HEADROOM_MB-projected) or None
+
+
+def serial_host_floor_mb(memory_mb):
+    """Host gate in addition to the guest budget and the original minimum.
+
+    Reserve 2 GiB for Windows and up to 4.5 GiB for cold profile growth
+    on the largest lanes. This is an admission rule, not a runtime RAM cap.
+    """
+    validate_memory_tier(memory_mb)
+    extra = 4608 if memory_mb >= 12288 else 0
+    return max(windows_floor_mb(memory_mb), memory_mb + 2048 + extra)
+
+
+def bounded_reclaim_mb(memory_mb, available_mb):
+    """Never flush a profile for a speculative large-lane probe."""
+    if available_mb is None:
+        return None
+    gap = serial_host_floor_mb(memory_mb) - available_mb
+    if gap <= 0 or gap > WARM_FLOOR_MB - CACHE_HEADROOM_MB:
+        return None
+    return gap + CACHE_HEADROOM_MB
