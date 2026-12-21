@@ -1,0 +1,14 @@
+{
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2"
+  },
+  "name": "math-research-mcp-gateway",
+  "private": true,
+  "scripts": {
+    "gpt": "node server_gpt_repaired_keyed.mjs",
+    "neon": "node server_neon_repaired_normal.mjs",
+    "setup": "node setup.mjs"
+  },
+  "type": "module",
+  "version": "1.0.0"
+}

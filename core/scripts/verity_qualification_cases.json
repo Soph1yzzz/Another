@@ -1,0 +1,47 @@
+[
+  {
+    "name": "qual_ok",
+    "success": true,
+    "request": {
+      "source": "theorem qual_ok (n : Nat) : n + 0 = n := Nat.add_zero n",
+      "expected": "import Lean\nopen Lean Elab Command in\nrun_cmd do\n  let env ← Lean.getEnv\n  let .ok stx := Lean.Parser.runParserCategory env `command \"axiom hubExpected_b89dfdbdf3f24969996f678e8cccf7a3 (n : Nat) : n + 0 = n\" | throwError \"Invalid single signature command\"\n  elabCommand stx\n",
+      "checker": "import Lean\nimport Expected\nimport Candidate\nprivate def rigidPermutations : Nat → List Lean.Name → List (List Lean.Name)\n  | 0, _ => [[]]\n  | n+1, xs => xs.flatMap (fun x => (rigidPermutations n (xs.erase x)).map (fun ys => x :: ys))\nopen Lean Elab Command in\nrun_cmd do\n  let env ← Lean.getEnv\n  let some expected := env.find? `hubExpected_b89dfdbdf3f24969996f678e8cccf7a3 | throwError \"Expected signature missing\"\n  let some actual := env.find? `qual_ok | throwError \"Target missing\"\n  match actual with\n  | .thmInfo _ => pure ()\n  | _ => throwError \"Target is not a theorem\"\n  unless expected.levelParams.length == actual.levelParams.length do\n    throwError \"Target universe count differs\"\n  let names := expected.levelParams\n  let orders := if names.length <= 5 then rigidPermutations names.length names else [names]\n  let equal ← liftTermElabM do\n    for order in orders do\n      let actualType := actual.type.instantiateLevelParams actual.levelParams (order.map Lean.Level.param)\n      if ← Lean.Meta.isDefEq expected.type actualType then return true\n    return false\n  unless equal do\n    throwError \"Target theorem type differs from registered formal statement\"\n#print axioms qual_ok\n",
+      "timeout": 120,
+      "modules": [],
+      "cache_namespace": null,
+      "memory_mb": 4096,
+      "max_parallel": 1,
+      "discard_profile_cache": false
+    }
+  },
+  {
+    "name": "qual_bad",
+    "success": false,
+    "request": {
+      "source": "theorem qual_bad : True := trivial",
+      "expected": "import Lean\nopen Lean Elab Command in\nrun_cmd do\n  let env ← Lean.getEnv\n  let .ok stx := Lean.Parser.runParserCategory env `command \"axiom hubExpected_09ec942710634e21bfd46e384b67cee0 : False\" | throwError \"Invalid single signature command\"\n  elabCommand stx\n",
+      "checker": "import Lean\nimport Expected\nimport Candidate\nprivate def rigidPermutations : Nat → List Lean.Name → List (List Lean.Name)\n  | 0, _ => [[]]\n  | n+1, xs => xs.flatMap (fun x => (rigidPermutations n (xs.erase x)).map (fun ys => x :: ys))\nopen Lean Elab Command in\nrun_cmd do\n  let env ← Lean.getEnv\n  let some expected := env.find? `hubExpected_09ec942710634e21bfd46e384b67cee0 | throwError \"Expected signature missing\"\n  let some actual := env.find? `qual_bad | throwError \"Target missing\"\n  match actual with\n  | .thmInfo _ => pure ()\n  | _ => throwError \"Target is not a theorem\"\n  unless expected.levelParams.length == actual.levelParams.length do\n    throwError \"Target universe count differs\"\n  let names := expected.levelParams\n  let orders := if names.length <= 5 then rigidPermutations names.length names else [names]\n  let equal ← liftTermElabM do\n    for order in orders do\n      let actualType := actual.type.instantiateLevelParams actual.levelParams (order.map Lean.Level.param)\n      if ← Lean.Meta.isDefEq expected.type actualType then return true\n    return false\n  unless equal do\n    throwError \"Target theorem type differs from registered formal statement\"\n#print axioms qual_bad\n",
+      "timeout": 120,
+      "modules": [],
+      "cache_namespace": null,
+      "memory_mb": 4096,
+      "max_parallel": 1,
+      "discard_profile_cache": false
+    }
+  },
+  {
+    "name": "qual_mathlib",
+    "success": true,
+    "request": {
+      "source": "import Mathlib.Data.Finset.Basic\nimport Mathlib.Data.Finset.Card\ntheorem qual_mathlib (s : Finset Nat) : s.card = s.card := rfl",
+      "expected": "import Lean\nimport Mathlib.Data.Finset.Basic\nimport Mathlib.Data.Finset.Card\nopen Lean Elab Command in\nrun_cmd do\n  let env ← Lean.getEnv\n  let .ok stx := Lean.Parser.runParserCategory env `command \"axiom hubExpected_8962ef9c74194d4f8d2eda44e4af1a92 (s : Finset Nat) : s.card = s.card\" | throwError \"Invalid single signature command\"\n  elabCommand stx\n",
+      "checker": "import Lean\nimport Expected\nimport Candidate\nprivate def rigidPermutations : Nat → List Lean.Name → List (List Lean.Name)\n  | 0, _ => [[]]\n  | n+1, xs => xs.flatMap (fun x => (rigidPermutations n (xs.erase x)).map (fun ys => x :: ys))\nopen Lean Elab Command in\nrun_cmd do\n  let env ← Lean.getEnv\n  let some expected := env.find? `hubExpected_8962ef9c74194d4f8d2eda44e4af1a92 | throwError \"Expected signature missing\"\n  let some actual := env.find? `qual_mathlib | throwError \"Target missing\"\n  match actual with\n  | .thmInfo _ => pure ()\n  | _ => throwError \"Target is not a theorem\"\n  unless expected.levelParams.length == actual.levelParams.length do\n    throwError \"Target universe count differs\"\n  let names := expected.levelParams\n  let orders := if names.length <= 5 then rigidPermutations names.length names else [names]\n  let equal ← liftTermElabM do\n    for order in orders do\n      let actualType := actual.type.instantiateLevelParams actual.levelParams (order.map Lean.Level.param)\n      if ← Lean.Meta.isDefEq expected.type actualType then return true\n    return false\n  unless equal do\n    throwError \"Target theorem type differs from registered formal statement\"\n#print axioms qual_mathlib\n",
+      "timeout": 120,
+      "modules": [],
+      "cache_namespace": null,
+      "memory_mb": 4096,
+      "max_parallel": 1,
+      "discard_profile_cache": false
+    }
+  }
+]

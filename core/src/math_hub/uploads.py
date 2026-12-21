@@ -1,0 +1,125 @@
+"""Bounded, resumable transport; never creates verification evidence."""
+import hashlib
+import re
+import time
+import uuid
+
+from .models import NotFoundError
+
+MAX_BYTES = 2 * 1024 * 1024
+MAX_CHUNK = 24 * 1024
+TTL = 86400
+
+
+def _row(conn, upload_id, actor_id):
+    if not isinstance(upload_id, str) or not upload_id:
+        raise ValueError("Unknown or expired upload")
+    row = conn.execute("SELECT * FROM artifact_uploads WHERE upload_id=? AND actor_id=?",
+                       (upload_id, actor_id)).fetchone()
+    if row is None or row["expires_at"] <= time.time():
+        raise ValueError("Unknown or expired upload")
+    return row
+
+
+def _status(row):
+    return {"upload_id": row["upload_id"], "next_offset": row["expected_bytes"] if row["artifact_id"] else len(row["data"]),
+            "expected_bytes": row["expected_bytes"], "expected_sha256": row["expected_sha256"],
+            "artifact_id": row["artifact_id"], "max_chunk_bytes": MAX_CHUNK}
+
+
+def begin_artifact_upload(svc, *, actor_id, session_id, problem_id, idempotency_key, expected_bytes=None, expected_sha256=None):
+    open_mode=expected_bytes is None and expected_sha256 is None
+    if open_mode:
+        expected_bytes,expected_sha256=0,""
+    if not open_mode and (type(expected_bytes) is not int or not 1 <= expected_bytes <= MAX_BYTES):
+        raise ValueError("Invalid expected_bytes")
+    if not open_mode and (not isinstance(expected_sha256, str) or not re.fullmatch("[0-9a-f]{64}", expected_sha256)):
+        raise ValueError("Expected SHA-256 must be 64 lowercase hexadecimal digits")
+    if not isinstance(problem_id, str) or not problem_id:
+        raise ValueError("Invalid problem_id")
+    if not isinstance(idempotency_key, str) or not 1 <= len(idempotency_key) <= 128:
+        raise ValueError("Invalid idempotency key")
+    with svc.db.write_tx() as conn:
+        now = time.time()
+        # Expiry never makes another author's data part of this write.
+        # Keep expired data and its original key for operator recovery.
+        # The prefix includes the unique upload ID and exceeds the client key limit.
+        conn.execute("""UPDATE artifact_uploads
+                     SET idempotency_key='expired:'||upload_id||hex(zeroblob(48))||':'||idempotency_key
+                     WHERE actor_id=? AND idempotency_key=? AND expires_at<=?""",
+                     (actor_id,idempotency_key,now))
+        if not conn.execute("SELECT 1 FROM problems WHERE problem_id=?", (problem_id,)).fetchone():
+            raise NotFoundError(f"Problem not found: {problem_id}")
+        prior = conn.execute("SELECT * FROM artifact_uploads WHERE actor_id=? AND idempotency_key=?",
+                             (actor_id,idempotency_key)).fetchone()
+        if prior:
+            if prior["problem_id"]!=problem_id or (not open_mode and (prior["expected_bytes"],prior["expected_sha256"])!=(expected_bytes,expected_sha256)):
+                raise ValueError("Upload idempotency conflict")
+            return _status(prior)
+        if conn.execute("SELECT count(*) FROM artifact_uploads WHERE actor_id=? AND artifact_id IS NULL AND expires_at>?",(actor_id,now)).fetchone()[0] >= 8:
+            raise ValueError("Actor upload quota exceeded")
+        if conn.execute("SELECT count(*) FROM artifact_uploads WHERE artifact_id IS NULL AND expires_at>?",(now,)).fetchone()[0] >= 64:
+            raise ValueError("Global upload quota exceeded")
+        uid = "upload_" + uuid.uuid4().hex
+        conn.execute("INSERT INTO artifact_uploads VALUES (?,?,?,?,?,?,?,?,NULL)",
+                     (uid,actor_id,problem_id,idempotency_key,expected_bytes,expected_sha256,b"",time.time()+TTL))
+        return _status(_row(conn,uid,actor_id))
+
+
+def append_artifact_chunk(svc, *, actor_id, session_id, upload_id, offset, content):
+    if type(offset) is not int or offset < 0 or not isinstance(content,str):
+        raise ValueError("Invalid chunk")
+    data = content.encode("utf-8")
+    if not 1 <= len(data) <= MAX_CHUNK:
+        raise ValueError("Chunk exceeds byte limit or is empty")
+    with svc.db.write_tx() as conn:
+        row = _row(conn,upload_id,actor_id)
+        if row["artifact_id"]:
+            raise ValueError("Upload already committed")
+        old = row["data"]
+        if offset < len(old):
+            if offset+len(data) <= len(old) and old[offset:offset+len(data)] == data:
+                return _status(row)
+            raise ValueError("Chunk replay conflict")
+        if offset != len(old) or offset+len(data) > (row["expected_bytes"] or MAX_BYTES):
+            raise ValueError("Incorrect offset or upload would overflow")
+        conn.execute("UPDATE artifact_uploads SET data=? WHERE upload_id=?", (old+data,upload_id))
+        return _status(_row(conn,upload_id,actor_id))
+
+
+def read_artifact_upload(svc, *, actor_id, upload_id):
+    with svc.db.read_tx() as conn:
+        return _status(_row(conn,upload_id,actor_id))
+
+
+def seal_artifact_upload(svc, *, actor_id, session_id, upload_id, expected_offset):
+    """Explicitly finish an open upload when the client cannot compute a hash."""
+    if type(expected_offset) is not int or not 1<=expected_offset<=MAX_BYTES:
+        raise ValueError("Invalid final offset")
+    with svc.db.write_tx() as conn:
+        row=_row(conn,upload_id,actor_id)
+        if row["artifact_id"]:
+            raise ValueError("Upload already committed")
+        data=row["data"]
+        if len(data)!=expected_offset:
+            raise ValueError("Final offset mismatch")
+        digest=hashlib.sha256(data).hexdigest()
+        if row["expected_bytes"] and (row["expected_bytes"]!=len(data) or row["expected_sha256"]!=digest):
+            raise ValueError("Upload integrity mismatch")
+        conn.execute("UPDATE artifact_uploads SET expected_bytes=?,expected_sha256=? WHERE upload_id=?",
+                     (len(data),digest,upload_id))
+        return _status(_row(conn,upload_id,actor_id))
+
+
+def resolve(conn, *, upload_id, actor_id, problem_id):
+    row = _row(conn,upload_id,actor_id)
+    if row["artifact_id"] or row["problem_id"] != problem_id:
+        raise ValueError("Upload already committed or belongs to another problem")
+    data = row["data"]
+    if len(data) != row["expected_bytes"] or hashlib.sha256(data).hexdigest() != row["expected_sha256"]:
+        raise ValueError("Upload incomplete or SHA-256 mismatch")
+    return data.decode("utf-8")
+
+
+def consume(conn, upload_id, artifact_id):
+    conn.execute("UPDATE artifact_uploads SET data=?,artifact_id=? WHERE upload_id=?", (b"",artifact_id,upload_id))

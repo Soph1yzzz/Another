@@ -1,0 +1,17 @@
+data/
+.env*
+.venv/
+*.db*
+*.sqlite*
+*.log
+*.token
+*.key
+*.pem
+*.dpapi
+*.pub
+*.jsonl
+__pycache__/
+.pytest_cache/
+*.py[cod]
+node_modules/
+core/src/math_hub/research_priority.json

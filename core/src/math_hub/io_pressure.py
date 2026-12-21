@@ -1,0 +1,143 @@
+"""Read-only pressure hints. No authority over proof validity or RAM limits."""
+import ctypes as ct
+import json
+import os
+from pathlib import Path
+import threading
+import time
+from contextlib import contextmanager
+from ctypes import wintypes as wt
+
+_latest={}
+_pause_until=0
+_next_probe=0
+_heavy_after=0
+
+
+_paused_mb=8192
+
+
+def defer_heavy(seconds=30, *, memory_mb=8192):
+    global _heavy_after, _paused_mb
+    _paused_mb=memory_mb
+    _heavy_after=time.monotonic()+seconds
+
+
+def heavy_paused():
+    # Non-blocking: poll actual Windows headroom while allowing genuinely
+    # small work. A fresh probe still passes both host and guest admission.
+    if time.monotonic() >= _heavy_after:
+        return False
+    from .memory_budget import windows_admission, windows_available_mb
+    return not windows_admission(_paused_mb, windows_available_mb())
+
+
+def recent_io_pressure():
+    return (_latest.get("queue",0)>=8 or
+            max(_latest.get("read_ms",0),_latest.get("write_ms",0))>=100)
+
+
+def disk_busy():
+    return time.monotonic() < _pause_until
+
+
+def _record(row):
+    global _latest, _pause_until, _next_probe
+    now=time.monotonic()
+    def busy(x):
+        return x.get("queue",0)>=8 or max(x.get("read_ms",0),x.get("write_ms",0))>=100
+    # Two consecutive overloaded samples. Allow a fresh probe at least
+    # every 15 seconds, even under continuous pressure.
+    if busy(row) and busy(_latest) and now>=_next_probe:
+        _pause_until=now+6
+        _next_probe=now+15
+    _latest=row
+
+
+def _monitor(stop,folder):
+    from .memory_budget import windows_available_mb
+    pdh=ct.WinDLL("pdh")
+    query=ct.c_void_p()
+    if pdh.PdhOpenQueryW(None,0,ct.byref(query)):return
+    class Val(ct.Structure):
+        _fields_=[("status",wt.DWORD),("value",ct.c_double)]
+    try:
+        fields={}
+        for key,path in (("queue",r"\LogicalDisk(C:)\Current Disk Queue Length"),
+                         ("read_ms",r"\LogicalDisk(C:)\Avg. Disk sec/Read"),
+                         ("write_ms",r"\LogicalDisk(C:)\Avg. Disk sec/Write"),
+                         ("read_B_s",r"\LogicalDisk(C:)\Disk Read Bytes/sec"),
+                         ("write_B_s",r"\LogicalDisk(C:)\Disk Write Bytes/sec"),
+                         ("pages_in_s",r"\Memory\Pages Input/sec"),
+                         ("pages_out_s",r"\Memory\Pages Output/sec"),
+                         ("page_reads_s",r"\Memory\Page Reads/sec"),
+                         ("cpu_pct",r"\Processor(_Total)\% Processor Time"),
+                         ("wsl_mb",r"\Process(vmmemWSL)\Working Set")):
+            ptr=ct.c_void_p()
+            if not pdh.PdhAddEnglishCounterW(query,path,0,ct.byref(ptr)):
+                fields[key]=ptr
+        pdh.PdhCollectQueryData(query)
+        while not stop.wait(3):
+            if pdh.PdhCollectQueryData(query):continue
+            row={"at_ms":time.time_ns()//1000000,"available_mb":windows_available_mb()}
+            for key,ptr in fields.items():
+                v=Val()
+                if not pdh.PdhGetFormattedCounterValue(ptr,0x200,None,ct.byref(v)) and v.status in (0,1):
+                    scale=1000 if key.endswith("_ms") else 1/1048576 if key=="wsl_mb" else 1
+                    row[key]=round(v.value*scale,3)
+            row.setdefault("wsl_mb",None)  # absent counter is not a zero sample
+            _record(row)
+            row.update(disk_defer=disk_busy(),heavy_defer=heavy_paused())
+            try:
+                from . import observe
+                if folder == observe.ROOT/"resources":
+                    observe.submit("resources",row)
+                    continue
+                folder.mkdir(parents=True,exist_ok=True)
+                dest=folder/time.strftime("resources-%Y%m%d.jsonl")
+                if not dest.exists() or dest.stat().st_size<16*1024**2:
+                    with dest.open("a",encoding="ascii") as f:
+                        f.write(json.dumps(row,separators=(",",":"))+"\n")
+            except Exception:
+                pass
+    finally:
+        pdh.PdhCloseQuery(query)
+
+
+def _extra(stop,path):
+    from . import observe, queue_observe, host_observe
+    host=host_observe.Sampler()
+    step=0
+    while not stop.is_set():
+        if step%2==0:
+            try:
+                observe.trace("host",**host.sample())
+            except Exception:
+                observe.trace("host_missed")
+        queue_observe.sample(path)
+        step+=1
+        stop.wait(6)
+
+
+@contextmanager
+def monitor(db):
+    stop=threading.Event()
+    thread=None
+    extra=None
+    if os.name=="nt":
+        folder=Path(db.db_path).parent/"diagnostics"/"resources"
+        thread=threading.Thread(target=_monitor,args=(stop,folder),daemon=True)
+        thread.start()
+        try:
+            from . import observe
+            if observe.active(db):
+                extra=threading.Thread(target=_extra,args=(stop,db.db_path),daemon=True)
+                extra.start()
+        except Exception:
+            extra=None
+    try:
+        yield
+    finally:
+        stop.set()
+        if thread:thread.join(4)
+        if extra:extra.join(.4)

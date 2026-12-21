@@ -1,0 +1,316 @@
+"""Persistent work allocation and bounded closure reconsideration, never proof evidence."""
+from datetime import datetime, timezone, timedelta
+import json
+from .db import canonical_json
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS finalization_dispatch (
+ archive_id TEXT PRIMARY KEY REFERENCES research_archives(archive_id),
+ actor_id TEXT NOT NULL UNIQUE REFERENCES actors(actor_id),
+ task_key TEXT NOT NULL, assigned_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS finalization_deferrals (
+ archive_id TEXT NOT NULL REFERENCES research_archives(archive_id),
+ actor_id TEXT NOT NULL REFERENCES actors(actor_id), task_key TEXT NOT NULL,
+ until_at TEXT NOT NULL, PRIMARY KEY(archive_id,actor_id,task_key));
+CREATE TABLE IF NOT EXISTS closure_reconsiderations (
+ round_id TEXT PRIMARY KEY REFERENCES research_rounds(round_id),
+ problem_id TEXT NOT NULL REFERENCES problems(problem_id),
+ basis_key TEXT NOT NULL, actor_id TEXT NOT NULL REFERENCES actors(actor_id),
+ route_json TEXT NOT NULL, reason TEXT NOT NULL,
+ opened_at TEXT NOT NULL, deadline TEXT NOT NULL,
+ UNIQUE(problem_id,basis_key));
+"""
+
+FINAL_ACTIONS = {"REPAIR_SOURCE_DEPENDENCY", "LANE_REAUDIT", "FORMALIZE_OR_RETRY",
+                 "REQUEST_TRUSTED_VERIFICATION", "SEMANTIC_ALIGNMENT"}
+_REQUIRED = {
+    "REPAIR_SOURCE_DEPENDENCY": ["get_finalization_target","read_claim_revision","get_lane_target"],
+    "LANE_REAUDIT": ["get_finalization_target", "record_lane_audit"],
+    "FORMALIZE_OR_RETRY": ["get_finalization_target", "propose_claim", "commit_result",
+                            "get_lane_target", "submit_formalization", "request_verification"],
+    "REQUEST_TRUSTED_VERIFICATION": ["get_finalization_target", "request_verification"],
+    "SEMANTIC_ALIGNMENT": ["get_finalization_target", "record_formal_alignment"],
+}
+_INSTRUCTIONS = {
+    "REPAIR_SOURCE_DEPENDENCY": "Inspect the selected attempt and exact dependency diagnostics. Repair stale pins before requesting verification. If a signed parent proof is retained, preserve it and do not requeue it. Resolve the specified source obstruction through a corrected submission and fresh independent reviews or document the blocker. Never override a human rejection.",
+    "LANE_REAUDIT": "Primary task: independently inspect the exact archived source and Lane review, then record_lane_audit. Preserve independence and both-family requirement.",
+    "FORMALIZE_OR_RETRY": "Primary task: build a faithful Lean formalization of the exact archived candidate, not a weaker substitute. Inspect prior attempts; commit the separate exact formal claim/artifact, submit_formalization and immediately request_verification. If blocked, preserve the actual obstacle in an artifact and record_strategy_outcome; never claim success without trusted evidence.",
+    "REQUEST_TRUSTED_VERIFICATION": "Primary task: recover a submitted exact formalization that has no verification job. Read its declaration and request_verification; do not create a duplicate formalization.",
+    "SEMANTIC_ALIGNMENT": "Primary task: independently compare the original candidate and exact trusted formal statement, including scope, assumptions and vacuity. Pass the assigned attempt_id to get_finalization_target to retrieve its exact formal target and evidence. Record alignment for the exact binding; do not equate kernel success with semantic correctness.",
+}
+
+def _repair_task(attempts):
+    for v in attempts:
+        if v["status"]!="WAITING_SOURCE_DEPENDENCY_CERTIFICATION": continue
+        for d in v["source_dependency_diagnostics"]:
+            if d["state"]!="PENDING":
+                return {"action":"REPAIR_SOURCE_DEPENDENCY","attempt_id":v["attempt_id"],"dependency":d}
+
+def _tasks(svc, conn, roster, trusted_cache=None, prepared_archives=None):
+    from . import finalization as f
+    from .archive_cache import advisory_scan
+    source = (advisory_scan(svc,conn,trusted_cache=trusted_cache)
+              if prepared_archives is None else prepared_archives)
+    for a in source:
+        base={k:a[k] for k in ("archive_id","problem_id","target_hash","review_hash") if k in a}
+        if a["status"]=="WAITING_LANE_AUDIT":
+            excluded=set(a["excluded_auditors"])
+            eligible={x for x in roster if x not in excluded and f._mixed_review(a["lane_review"],x)}
+            if eligible: yield {**base,"action":"LANE_REAUDIT"},eligible
+        elif a["status"]=="FORMALIZATION_QUEUE":
+            attempts=a["attempts"]
+            align=[v for v in attempts if v["status"]=="WAITING_SEMANTIC_ALIGNMENT"]
+            if align:
+                for v in align:
+                    eligible=set(roster)-set(v["excluded_reviewers"])
+                    if eligible:
+                        yield {**base,"action":"SEMANTIC_ALIGNMENT","attempt_id":v["attempt_id"]},eligible
+                        break
+                continue
+            if any(v["status"]=="WAITING_SOURCE_DEPENDENCY_CERTIFICATION" for v in attempts):
+                repair=_repair_task(attempts)
+                if repair: yield {**base,**repair},set(roster)
+                continue
+            pending=[v for v in attempts if v["status"]=="WAITING_TRUSTED_VERIFICATION"]
+            if pending:
+                if not any(v["job"] for v in pending):
+                    v=pending[0]
+                    task={**base,"action":"REQUEST_TRUSTED_VERIFICATION","attempt_id":v["attempt_id"],"formal_claim_id":v["formal_claim_id"],"formal_artifact_id":v["formal_artifact_id"]}
+                    if v.get("target_declaration"): task["target_declaration"]=v["target_declaration"]
+                    yield task,set(roster)
+                continue
+            if any(v["status"] in ("WAITING_DEPENDENCY_VERIFICATION","WAITING_SOURCE_DEPENDENCY_CERTIFICATION") for v in attempts):
+                continue
+            yield {**base,"action":"FORMALIZE_OR_RETRY","previous_attempt_count":len(attempts),"previous_attempt_ids":[v["attempt_id"] for v in reversed(attempts[-10:])]},set(roster)
+
+def _key(task):
+    parts=[task["action"],task.get("attempt_id"),task["target_hash"],task["review_hash"]]
+    if task["action"]=="REPAIR_SOURCE_DEPENDENCY": parts.append(task["dependency"])
+    return canonical_json(parts)
+
+def current_assignment(conn, actor):
+    return conn.execute("SELECT * FROM finalization_dispatch WHERE actor_id=? AND expires_at>?",(actor,datetime.now(timezone.utc).isoformat())).fetchone()
+
+
+def _retrievable(svc,conn,task,trusted_cache=None):
+    # Advisory scans avoid large attachment reads, but actual leases must pass
+    # the authoritative full getter before being assigned or returned again.
+    from . import finalization as f
+    a=f._archive_status(svc,conn,task["archive_id"],scheduler=True,trusted_cache=trusted_cache)
+    if a.get("target_hash")!=task["target_hash"] or a.get("review_hash")!=task["review_hash"]:
+        return False
+    action=task["action"]
+    if action=="LANE_REAUDIT":
+        return a["status"]=="WAITING_LANE_AUDIT"
+    if a["status"]!="FORMALIZATION_QUEUE":
+        return False
+    attempts=a["attempts"]
+    if action=="REPAIR_SOURCE_DEPENDENCY":
+        repair=_repair_task(attempts)
+        return bool(repair and all(task.get(k)==v for k,v in repair.items()) and
+                    not any(v["status"]=="WAITING_SEMANTIC_ALIGNMENT" for v in attempts))
+    if action=="REQUEST_TRUSTED_VERIFICATION" and any(v["status"]=="WAITING_SOURCE_DEPENDENCY_CERTIFICATION" for v in attempts):
+        return False
+    if action=="FORMALIZE_OR_RETRY":
+        return not any(v["status"] in ("WAITING_TRUSTED_VERIFICATION","WAITING_SEMANTIC_ALIGNMENT","WAITING_DEPENDENCY_VERIFICATION","WAITING_SOURCE_DEPENDENCY_CERTIFICATION") for v in attempts)
+    expected="WAITING_SEMANTIC_ALIGNMENT" if action=="SEMANTIC_ALIGNMENT" else "WAITING_TRUSTED_VERIFICATION"
+    return any(v["attempt_id"]==task.get("attempt_id") and v["status"]==expected and (action!="REQUEST_TRUSTED_VERIFICATION" or (not v["job"] and (not task.get("target_declaration") or task["target_declaration"]==v.get("target_declaration")))) for v in attempts)
+
+
+def recent_resource_blocks(conn,at):
+    """Advisory tie-break only, never a mathematical objection or exclusion.
+
+    Require two distinct workers reporting the same structured resource or
+    environment obstacle for the same immutable stage, within ten minutes.
+    Free text, expired trials and mathematical method failures do not count.
+    """
+    rows=conn.execute("""SELECT t.archive_id,t.task_key,group_concat(DISTINCT t.actor_id)
+        FROM v4_trial t JOIN v4_failure_scope fs ON fs.trial_id=t.trial_id
+        JOIN strategy_outcomes s ON s.outcome_id=fs.outcome_id
+        WHERE t.assignment_kind='FINAL' AND t.action='FORMALIZE_OR_RETRY'
+          AND t.state='BLOCKED' AND t.closed_at>=? AND t.closed_at<=?
+          AND fs.kind IN ('RESOURCE','ENVIRONMENT')
+          AND s.actor_id=t.actor_id AND s.created_at>=t.assigned_at
+          AND s.created_at<=t.closed_at AND s.outcome IN ('FAILED','PARTIAL','INCONCLUSIVE')
+        GROUP BY t.archive_id,t.task_key,fs.kind,fs.method_json,fs.env_json,fs.limits_json,fs.assumptions_json,fs.domain_json,fs.basis_json,fs.revisit_json
+        HAVING count(DISTINCT t.actor_id)>=2""",
+        ((at-timedelta(minutes=10)).isoformat(),at.isoformat()))
+    from .worker_identity import family_of
+    return {(r[0],r[1]) for r in rows if len({family_of(a) for a in r[2].split(",") if family_of(a)})>=2}
+
+
+def finalization_assignment(svc,conn,actor,at,*,proof_peers=(),prepared_archives=None):
+    from . import team, v4_trials
+    if not team.enabled() or not team.worker(actor): return None
+    roster=set(team.active(conn,at))
+    if actor not in roster: return None
+    # Complete the furthest advanced actionable pipeline stages first;
+    # FIFO within each stage. The actual Lean backlog takes precedence over
+    # admitting more candidates into it.
+    priority={"REPAIR_SOURCE_DEPENDENCY":4,"SEMANTIC_ALIGNMENT":0,"REQUEST_TRUSTED_VERIFICATION":1,"FORMALIZE_OR_RETRY":2,"LANE_REAUDIT":3}
+    trusted_cache={}
+    migrated=v4_trials.active(conn)
+    resource_blocks=recent_resource_blocks(conn,at) if migrated else set()
+    def rank(item):
+        task=item[0]
+        return (priority[task["action"]],
+                (task["archive_id"],_key(task)) in resource_blocks,
+                task.get("previous_attempt_count",0))
+    # Existing leases, independent eligibility and reserved retry opportunities
+    # are unchanged. An obstacle never removes a candidate from the queue.
+    tasks=sorted(_tasks(svc,conn,roster,trusted_cache,**({"prepared_archives":prepared_archives} if prepared_archives is not None else {})),key=rank)
+    retrieval_cache={}
+    def retrievable(task):
+        key=task["archive_id"]
+        if key not in retrieval_cache:
+            retrieval_cache[key]=_retrievable(svc,conn,task,trusted_cache)
+        return retrieval_cache[key]
+    available={task["archive_id"]:(task,eligible) for task,eligible in tasks}
+    conn.execute("DELETE FROM finalization_deferrals WHERE until_at<=?",(at.isoformat(),))
+    # A lease is for the exact stage and immutable binding. Completion, rejection,
+    # loss of eligibility or expiry releases it; queued/running verifier jobs need no worker.
+    for lease in list(conn.execute("SELECT * FROM finalization_dispatch")):
+        item=available.get(lease["archive_id"])
+        if not item or lease["actor_id"] not in item[1] or lease["task_key"]!=_key(item[0]) or not retrievable(item[0]):
+            conn.execute("DELETE FROM finalization_dispatch WHERE archive_id=?",(lease["archive_id"],))
+            continue
+        blocked=not migrated and item[0]["action"]=="FORMALIZE_OR_RETRY" and conn.execute("""SELECT 1 FROM strategy_outcomes s
+          JOIN artifacts a ON a.artifact_id=s.artifact_id WHERE s.problem_id=? AND s.actor_id=?
+          AND s.created_at>=? AND a.created_at>=? AND s.artifact_hash=a.content_hash
+          AND s.outcome IN ('FAILED','INCONCLUSIVE','PARTIAL') LIMIT 1""",
+          (item[0]["problem_id"],lease["actor_id"],lease["assigned_at"],lease["assigned_at"])).fetchone()
+        if blocked or lease["expires_at"]<=at.isoformat():
+            conn.execute("DELETE FROM finalization_dispatch WHERE archive_id=?",(lease["archive_id"],))
+            conn.execute("INSERT INTO finalization_deferrals VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET until_at=max(until_at,excluded.until_at)",
+                         (lease["archive_id"],lease["actor_id"],lease["task_key"],(at+timedelta(minutes=10)).isoformat()))
+    deferrals={}
+    for row in conn.execute("SELECT archive_id,task_key,actor_id FROM finalization_deferrals WHERE until_at>?",(at.isoformat(),)):
+        deferrals.setdefault((row["archive_id"],row["task_key"]),set()).add(row["actor_id"])
+    for task,eligible in tasks:
+        eligible.difference_update(deferrals.get((task["archive_id"],_key(task)),()))
+    tasks=[(task,eligible) for task,eligible in tasks if eligible]
+    # Scale by actionable unique archives, not asynchronous jobs or blocked candidates.
+    backlog=len(tasks)
+    cap=min(5 if backlog>=50 else 4 if backlog>=20 else 3 if backlog>=10 else 2 if backlog>=5 else 1,max(1,len(roster)-1),backlog)
+    leases=list(conn.execute("SELECT * FROM finalization_dispatch ORDER BY expires_at,archive_id"))
+    # Never evict another live assignment just because the queue shrank.
+    mine=next((x for x in leases if x["actor_id"]==actor),None)
+    if not mine and len(leases)<cap:
+        occupied={x["archive_id"] for x in leases}
+        from .worker_identity import family_of
+        busy={x["actor_id"] for x in leases}
+        # At high load balance family slots symmetrically whenever eligible:
+        # each family is guaranteed at least cap//2 slots; odd slots are first-come.
+        # If a family has no eligible remaining work, use any available worker.
+        min_quota=cap//2
+        families=("gpt","neon")
+        family=family_of(actor)
+        if cap>=3 and family in families:
+            counts={f:sum(family_of(x)==f for x in busy) for f in families}
+            other=next(f for f in families if f!=family)
+            remaining=cap-len(leases)
+            needed=max(0,min_quota-counts[other])
+            if needed>=remaining:
+                # Match distinct idle workers to distinct authoritatively
+                # retrievable targets, never advisory-only targets.
+                edges=[]
+                for task,eligible in tasks:
+                    idle={x for x in eligible-busy if family_of(x)==other}
+                    if idle and task["archive_id"] not in occupied and retrievable(task):
+                        edges.append(idle)
+                matches={}
+                def match(i,seen):
+                    for worker in edges[i]-seen:
+                        seen.add(worker)
+                        if worker not in matches or match(matches[worker],seen):
+                            matches[worker]=i
+                            return True
+                    return False
+                for i in range(len(edges)):
+                    match(i,set())
+                    if len(matches)>=remaining: return None
+        ordered=tasks
+        # Under sustained audit backlog, allocate at least one slot to that
+        # stage if an eligible auditor exists. Do not preempt live leases.
+        if cap>=3 and sum(t["action"]=="LANE_REAUDIT" for t,_ in tasks)>=10:
+            if not any(available[x["archive_id"]][0]["action"]=="LANE_REAUDIT" for x in leases):
+                if any(t["action"]=="LANE_REAUDIT" and actor in e and t["archive_id"] not in occupied and retrievable(t) for t,e in tasks):
+                    ordered=sorted(tasks,key=lambda item:item[0]["action"]!="LANE_REAUDIT")
+                elif len(leases)>=cap-1 and any(t["action"]=="LANE_REAUDIT" and (e-busy) and t["archive_id"] not in occupied and retrievable(t) for t,e in tasks):
+                    return None
+        # Repeatedly unsuccessful routes should not monopolize work, but
+        # neither should they starve forever behind newly arriving attempts.
+        if ordered is tasks and cap>=4 and len(leases)>=cap-1:
+            def retry(t): return t["action"]=="FORMALIZE_OR_RETRY" and t.get("previous_attempt_count",0)>0
+            if not any(retry(available[x["archive_id"]][0]) for x in leases):
+                ordered=sorted(tasks,key=lambda item:not retry(item[0]))
+        for task,eligible in ordered:
+            # Soft priority: protect proof time when an independent complementary
+            # worker can take this task. Hard formalization retries and tasks
+            # with no eligible idle peer remain available to the proof specialist.
+            if proof_peers and (eligible & set(proof_peers))-busy:
+                if not (task["action"]=="FORMALIZE_OR_RETRY" and task.get("previous_attempt_count",0)>0):
+                    continue
+            if actor in eligible and task["archive_id"] not in occupied and retrievable(task):
+                expiry=(at+timedelta(minutes=20)).isoformat()
+                conn.execute("INSERT INTO finalization_dispatch VALUES (?,?,?,?,?)",(task["archive_id"],actor,_key(task),at.isoformat(),expiry))
+                mine={"archive_id":task["archive_id"],"actor_id":actor,"expires_at":expiry}
+                break
+    if not mine: return None
+    task=available[mine["archive_id"]][0]
+    return {**task,"required_tools":_REQUIRED[task["action"]],"instruction":_INSTRUCTIONS[task["action"]]+' Retrieve with get_finalization_target(archive_id="assigned", worker_handle=your existing handle) to avoid transcription errors. Verify exact returned hashes; never substitute another target. Call next_research_problem after a real attempt or stage completion. Lease expires automatically; it is not proof evidence.',
+            "finalization_lease_expires_at":mine["expires_at"],"finalization_capacity":cap,"actionable_backlog":backlog}
+
+def pending_reconsideration(conn,pid,at):
+    row=conn.execute("SELECT * FROM closure_reconsiderations WHERE problem_id=? ORDER BY opened_at DESC LIMIT 1",(pid,)).fetchone()
+    if not row or row["deadline"]<=at.isoformat(): return None
+    if conn.execute("""SELECT 1 FROM strategy_outcomes s JOIN artifacts a ON a.artifact_id=s.artifact_id
+        WHERE s.problem_id=? AND s.actor_id=? AND s.created_at>=? AND s.artifact_hash=a.content_hash
+        AND (?!='DISSENT' OR a.created_at>=?) LIMIT 1""",
+        (pid,row["actor_id"],row["opened_at"],row["reason"],row["opened_at"])).fetchone(): return None
+    return dict(row)
+
+def reconsider_before_archive(conn,r,votes,at):
+    """One bounded opportunity per exact archive, not a minority veto forever."""
+    basis=r["archive_id"] or "NO_ARCHIVE"
+    if conn.execute("SELECT 1 FROM closure_reconsiderations WHERE problem_id=? AND basis_key=?",(r["problem_id"],basis)).fetchone(): return None
+    dissent=[v for v in votes if v["vote"]=="CONTINUE"]
+    documented=conn.execute("SELECT 1 FROM strategy_outcomes WHERE problem_id=? LIMIT 1",(r["problem_id"],)).fetchone()
+    if not dissent and documented: return None
+    # Dissenting researcher gets the opportunity to actually test their own route.
+    # If no structured outcome exists, ask one voter to document exploration instead.
+    candidates=dissent or [v for v in votes if v["vote"]=="ARCHIVE"]
+    # Rotate over family-neutral suffix ordering, preferring workers who have
+    # carried fewer previous reconsiderations; no fixed GPT/Neon assignment.
+    counts={row["actor_id"]:row["n"] for row in conn.execute("SELECT actor_id,count(*) n FROM closure_reconsiderations GROUP BY actor_id")}
+    who=min(candidates,key=lambda v:(counts.get(v["actor_id"],0),v["created_at"],v["actor_id"].split("-",1)[-1]))
+    reason="DISSENT" if dissent else "MISSING_STRATEGY_RECORD"
+    route=json.loads(who["reason_json"])
+    conn.execute("INSERT INTO closure_reconsiderations VALUES (?,?,?,?,?,?,?,?)",
+                 (r["round_id"],r["problem_id"],basis,who["actor_id"],canonical_json(route),reason,at.isoformat(),(at+timedelta(minutes=20)).isoformat()))
+    return reason
+
+def closure_assignment(conn,pid,actor,at):
+    p=conn.execute("SELECT solved_claim_id FROM problems WHERE problem_id=?",(pid,)).fetchone()
+    latest=conn.execute("SELECT round_id,decision FROM research_rounds WHERE problem_id=? ORDER BY round_no DESC LIMIT 1",(pid,)).fetchone()
+    if not p or p["solved_claim_id"] or not latest or latest["decision"]!="TIE_CONTINUE":return None
+    row=pending_reconsideration(conn,pid,at)
+    if row and row["round_id"]!=latest["round_id"]: return None
+    if not row:
+        # An expired or documented opportunity is not automatic closure; obtain
+        # a new vote. Only the current round may trigger the fresh ballot.
+        from . import team
+        from .worker_identity import family_of
+        ready=conn.execute("""SELECT c.* FROM closure_reconsiderations c JOIN research_rounds r ON r.round_id=c.round_id
+          WHERE c.problem_id=? AND r.round_no=(SELECT max(round_no) FROM research_rounds WHERE problem_id=?)""",(pid,pid)).fetchone()
+        roster=team.active(conn,at) if ready else []
+        if ready and actor in roster and len({family_of(x) for x in roster})>=2:
+            return {"action":"CLOSURE_REVIEW_READY","problem_id":pid,"round_id":ready["round_id"],"required_tools":["request_team_review"],
+                    "instruction":"The bounded reconsideration was documented or its deadline passed. Inspect the actual result or missing attempt, then request_team_review for a fresh independent vote. Expiry alone is not closure or mathematical evidence."}
+        return None
+    if row["actor_id"]!=actor:return None
+    conn.execute("DELETE FROM finalization_dispatch WHERE actor_id=?",(actor,))
+    return {"action":"CLOSURE_RECONSIDERATION","problem_id":pid,"round_id":row["round_id"],
+            "route":json.loads(row["route_json"]),"reason":row["reason"],"deadline":row["deadline"],
+            "required_tools":["commit_result","record_strategy_outcome","request_team_review"],
+            "instruction":"Before reconsidering closure, test the concrete distinct route if dissenting, or document the actual explored routes and remaining obstacles if missing provenance. Use real artifact-backed findings; a timeout is not impossibility. Do not repeat futile attempts or fabricate outcomes. Record_strategy_outcome, then request_team_review for a fresh independent vote. The opportunity is bounded; no automatic proof or closure follows."}
