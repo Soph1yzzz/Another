@@ -52,4 +52,4 @@ Give an assistant with local terminal access this request.
 
 The demo uses Windows and Python 3.11. Chat integration depends on the client's MCP support. The Lean environment requires separate setup.
 
-v1.0.0 · [License and attribution](LICENSE)
+v1.1.0 · [License and attribution](LICENSE)
