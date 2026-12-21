@@ -136,7 +136,9 @@ async function openBackend(actor, recoverHandshake=false, timing) {
 class BackendPool {
   constructor(actor) { this.actor=actor; this.slots=[]; this.waiters=[]; this.catalog=null; }
   take() {
-    let slot=this.slots.find(s=>!s.busy&&!s.dead);
+    // Reuse a connected backend before paying for another initialization.
+    const available=s=>!s.busy&&!s.dead;
+    let slot=this.slots.find(s=>available(s)&&s.client) || this.slots.find(available);
     if (!slot && this.slots.length<poolLimit) {
       slot={pool:this,busy:false,dead:false,client:null};
       this.slots.push(slot);

@@ -1,6 +1,7 @@
 // Opt-in local observations, not an execution journal or a delivery receipt.
 // Never write request/response payloads, URLs, headers, upstream IDs or errors.
 import { createHash, randomUUID } from 'node:crypto';
+import { createServer } from 'node:net';
 import { constants } from 'node:fs';
 import { lstat, open, realpath, unlink } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -12,7 +13,7 @@ export function createCallTrace() {
   const rows=[], epoch=randomUUID().slice(0,8);
   let seq=0;
   const timelines=new WeakMap();
-  const phases=new Set(['queue_entered','slot_acquired','connect_started','connect_finished','catalog_received','sdk_invoked','sdk_reply','sdk_rejected','pool_failed']);
+  const phases=new Set(['queue_entered','slot_acquired','connect_started','connect_finished','first_handshake','idle_probe','probe_complete','catalog_received','sdk_invoked','sdk_reply','sdk_rejected','pool_failed']);
   function mark(row,phase) {
     const t=timelines.get(row);
     if(t && phases.has(phase) && !(phase in t.offset_ms))
@@ -77,7 +78,7 @@ const RPC = new Map([
 ]);
 // Fixed names only; future/unknown catalogue names remain generic in this file.
 const NAMED = new Set([
-  'reserve_work','read_state','read_changes','get_team_state','list_incomplete_work','list_team_messages',
+  'archive_research','append_artifact_chunk','begin_artifact_upload','reserve_work','read_state','read_changes','get_team_state','list_incomplete_work','list_team_messages',
   'next_research_problem','propose_claim','commit_result','record_lane_review',
   'record_lane_audit','submit_formalization','request_verification','record_formal_alignment',
   'get_research_identity','get_hub_capabilities','get_verification_profile','search_research_knowledge',
@@ -103,6 +104,44 @@ export function createTransportTrace(family, directory=process.env.MATH_GATEWAY_
   const names=[0,1].map(i=>join(directory,`another-${family}-local.${i}.jsonl`));
   const lock=join(directory,`another-${family}-local.writer`);
 
+  // Windows releases a named pipe on process death. Keep the file sentinel
+  // for compatibility with older writers, which don't know about this guard.
+  // Never take over an unmarked legacy sentinel, even if it looks old.
+  const marker='another-trace-v2\n';
+  let guard, nextProbe=0;
+  async function acquireGuard() {
+    const key=createHash('sha256').update(canonical(lock)).digest('hex');
+    const server=createServer(socket=>socket.destroy());
+    await new Promise((ok,fail)=>{
+      server.once('error',fail);
+      server.listen({path:'\\\\.\\pipe\\another-trace-'+key,exclusive:true},ok);
+    });
+    guard=server;
+    guard.unref();
+  }
+  async function claim() {
+    const windows=process.platform==='win32';
+    if(windows)await acquireGuard();
+    let handle;
+    try {handle=await open(lock,'wx',0o600);}
+    catch(e) {
+      if(!windows || e.code!=='EEXIST')throw e;
+      const old=await lstat(lock,{bigint:true});
+      if(!old.isFile() || old.isSymbolicLink() || old.nlink!==1n ||
+         old.size!==BigInt(marker.length) || !privateMode(old))throw e;
+      const existing=await open(lock,'r');
+      try {
+        if(!same(old,await existing.stat({bigint:true})) ||
+           await existing.readFile('utf8')!==marker)throw e;
+        lockStat=old;
+      } finally {await existing.close();}
+      return;
+    }
+    try {
+      lockStat=await handle.stat({bigint:true});
+      if(windows)await handle.writeFile(marker);
+    } finally {await handle.close();}
+  }
   async function checkedDirectory() {
     const s=await lstat(directory,{bigint:true});
     if (!s.isDirectory() || s.isSymbolicLink() || !privateMode(s) || (dirStat && !same(dirStat,s)))
@@ -123,8 +162,7 @@ export function createTransportTrace(family, directory=process.env.MATH_GATEWAY_
     if (!isAbsolute(directory) || (process.platform==='win32' && !/^[a-z]:[\\/]/i.test(directory))
         || canonical(await realpath(directory))!==canonical(directory)) throw new Error('diagnostic directory must be a local physical path');
     dirStat=await checkedDirectory();
-    const handle=await open(lock,'wx',0o600); // no sharing across same-family instances; stale lock fails off
-    try {lockStat=await handle.stat({bigint:true});}finally{await handle.close();}
+    await claim();
     const [zero,one]=await Promise.all(names.map(segment));
     slot=one && (!zero || one.mtimeNs>zero.mtimeNs)?1:0;
     log.state='ready';
@@ -162,6 +200,17 @@ export function createTransportTrace(family, directory=process.env.MATH_GATEWAY_
     } finally {await fd.close();}
   }
   async function release() {
+    try {await releaseFile();}
+    finally {
+      lockStat=null; // A later retry must never unlink a previous generation.
+      if(guard) {
+        const owner=guard;
+        guard=null;
+        await new Promise(done=>owner.close(done));
+      }
+    }
+  }
+  async function releaseFile() {
     if (!lockStat)return;
     await checkedDirectory();
     let current;
@@ -183,7 +232,11 @@ export function createTransportTrace(family, directory=process.env.MATH_GATEWAY_
         await put(Buffer.concat(queue.splice(0,beingWritten),bytes));
         log.written+=beingWritten;beingWritten=0;
       }
-    } catch {
+    } catch(e) {
+      const safe=['EACCES','EPERM','ENOSPC','EEXIST','EADDRINUSE','ENOENT','EBUSY'];
+      log.last_failure=safe.includes(e?.code)?e.code:'TRACE_IO';
+      log.failed_phase=log.state==='pending'?'init':'append';
+      nextProbe=performance.now()+30000;
       log.state='unavailable';log.sink_errors++;log.possibly_dropped+=queue.length+beingWritten;queue.length=0;
       try {await release();}catch{/* stale lock: fail off until operator confirms writer exit */}
     }
@@ -195,6 +248,8 @@ export function createTransportTrace(family, directory=process.env.MATH_GATEWAY_
   function record(start,stage,fields={}) {
     const n=++ordinal;
     try {
+      if(!closing && !running && log.state==='unavailable' && performance.now()>=nextProbe)
+        log.state='pending';
       if (log.state==='unavailable'||queue.length>=queueCap) {log.possibly_dropped++;return;}
       const row=Buffer.from(JSON.stringify({v:1,family,epoch,n,at_ms:Date.now(),stage,
         elapsed_ms:Math.round(performance.now()-start),...fields})+'\n');
