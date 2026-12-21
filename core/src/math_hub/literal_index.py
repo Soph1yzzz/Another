@@ -1,5 +1,6 @@
 """Optional read-only, contentless candidate index. The hub remains authoritative."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -87,12 +88,15 @@ def candidates(conn, sql, params, query, folder=None):
         terms = " AND ".join('"'+s.lower()+'"' for s in pieces[:12])
         # Keep optional index handles separate from the caller's read transaction.
         # In particular DETACH inside BEGIN DEFERRED can fail with SQLITE_LOCKED.
+        # Legacy pages can bind larger candidate sets as one JSON array.
+        # Retain the original threshold for arbitrary SQL callers.
+        cap = 2049 if sql.startswith("WITH knowledge AS (") else 256
         with closing(sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1", uri=True)) as index:
             hits = {r[0] for r in index.execute(
-                "SELECT rowid FROM grams WHERE grams MATCH ? LIMIT 256", (terms,))}
+                "SELECT rowid FROM grams WHERE grams MATCH ? LIMIT ?", (terms,cap))}
         search_stage("index",tick,count=len(hits))
         columns = "title,content,created_at,artifact_id"
-        if len(hits) >= 256 or sql.count(columns) != 1 or sql.count("FROM artifacts") != 1:
+        if len(hits) >= cap or sql.count(columns) != 1 or sql.count("FROM artifacts") != 1:
             return sql, params
         tick=time.perf_counter()
         coverage = _coverage(path, identity)
@@ -111,11 +115,14 @@ def candidates(conn, sql, params, query, folder=None):
             covered = coverage.get(aid)
             if covered is None or covered[0] in hits or covered[1] != sha:
                 possible.append(aid)
-                if len(possible) > 512:
+                if len(possible) > max(512,cap-1):
                     search_stage("metadata",tick,count=len(possible))
                     return sql, params
         search_stage("metadata",tick,count=len(possible))
         predicate = "artifact_id IN (" + ",".join("?" for _ in possible) + ")" if possible else "0"
+        if len(possible) > 512:
+            predicate = "artifact_id IN (SELECT value FROM json_each(?))"
+            possible = [json.dumps(possible)]
         body = ("(SELECT src.content FROM main.artifacts src "
                 "WHERE src.artifact_id=artifacts.artifact_id)" if indexed else "content")
         field = (f"CASE WHEN {predicate} OR instr(lower(title),lower(?))>0 "

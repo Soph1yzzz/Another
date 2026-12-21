@@ -304,7 +304,7 @@ def search_research_knowledge(svc, *, query, problem_id=None, limit=20, offset=0
                  'ARTIFACT' AS kind, 'STORED_ARTIFACT' AS status,
                  EXISTS(SELECT 1 FROM research_archives r WHERE r.artifact_id=a.artifact_id
                         AND r.claim_id=a.claim_id) AS has_archive
-          FROM artifacts a WHERE (? IS NULL OR a.problem_id=?)
+          FROM artifacts a WHERE {scope_filter}
           AND (instr(lower(a.title),lower(?))>0 OR a.artifact_id=? OR a.claim_id=?)
           ORDER BY a.created_at DESC,a.artifact_id LIMIT ? OFFSET ?"""
         with svc.db.read_tx() as conn:
@@ -312,7 +312,10 @@ def search_research_knowledge(svc, *, query, problem_id=None, limit=20, offset=0
             import time
             tick=time.perf_counter()
             try:
-                rows=[dict(r) for r in conn.execute(sql,(problem_id,problem_id,query,query,query,limit+1,offset))]
+                scope_filter = "1" if problem_id is None else "a.problem_id=?"
+                args = () if problem_id is None else (problem_id,)
+                rows=[dict(r) for r in conn.execute(sql.format(scope_filter=scope_filter),
+                      (*args,query,query,query,limit+1,offset))]
             finally:
                 search_stage("titles",tick)
         return {"results":rows[:limit],"next_offset":offset+limit if len(rows)>limit else None,
@@ -321,27 +324,27 @@ def search_research_knowledge(svc, *, query, problem_id=None, limit=20, offset=0
         raise ValueError("view must be legacy, evidence, or composition")
     if view=="legacy" and cursor is None and scope is None and goal_ref is None:
         # Literal substring search, SQL parameters only; excerpts are untrusted research data.
-        sql="""
-        WITH knowledge AS (
-          SELECT 'CLAIM_REVISION' kind,r.revision_id id,c.problem_id,c.title title,r.statement body,r.created_at,
-           r.claim_id||'@'||r.version reference,'UNVERIFIED_REFERENCE' status FROM claim_revisions r JOIN claims c ON c.claim_id=r.claim_id
-          UNION ALL SELECT 'ARTIFACT',artifact_id,problem_id,title,content,created_at,artifact_id,'STORED_ARTIFACT' FROM artifacts
-          UNION ALL SELECT 'DIRECTION',direction_id,problem_id,title,statement||' '||route||' '||rationale,created_at,direction_id,origin FROM research_directions
-          UNION ALL SELECT 'STRATEGY',outcome_id,problem_id,strategy,findings||' '||limitations||' '||transferable,created_at,artifact_id,outcome||'_SELF_REPORTED' FROM strategy_outcomes
-          UNION ALL SELECT 'LITERATURE',lit_id,problem_id,citation,checked_scope||' '||relation_to_problem||' '||url, retrieved_at,lit_id,'REPORTED_CITATION' FROM literature
-          UNION ALL SELECT 'LITERATURE_FACT',f.fact_id,l.problem_id,l.citation,f.statement||' '||f.locator||' '||f.limitations,f.created_at,f.lit_id,'REPORTED_EXTRACTION' FROM literature_facts f JOIN literature l ON l.lit_id=f.lit_id
-          UNION ALL SELECT 'SKILL',v.skill_version_id,NULL,s.name,v.definition_text||' '||v.failure_conditions,v.created_at,s.name||'@'||v.version,v.status FROM skill_versions v JOIN skills s ON s.skill_id=v.skill_id
-        ) SELECT kind,id,problem_id,title,substr(body,1,1800) excerpt,reference,status,created_at FROM knowledge
-        WHERE """
-        # SQLite can merge the ordered branches and stop after offset + limit.
-        # Never materialize a separate page for every kind. A direct equality
-        # allows index seeks within one problem even if trigram lookup declines.
-        params = (query, query, limit, offset)
+        # Every global page is contained in the first offset+limit matches
+        # of each branch under the very same order. Keep the literal recheck.
+        branches = (
+            "SELECT 'CLAIM_REVISION' kind,r.revision_id id,c.problem_id,c.title title,r.statement body,r.created_at,r.claim_id||'@'||r.version reference,'UNVERIFIED_REFERENCE' status FROM claim_revisions r JOIN claims c ON c.claim_id=r.claim_id",
+            "SELECT 'ARTIFACT',artifact_id,problem_id,title,content,created_at,artifact_id,'STORED_ARTIFACT' FROM artifacts",
+            "SELECT 'DIRECTION',direction_id,problem_id,title,statement||' '||route||' '||rationale,created_at,direction_id,origin FROM research_directions",
+            "SELECT 'STRATEGY',outcome_id,problem_id,strategy,findings||' '||limitations||' '||transferable,created_at,artifact_id,outcome||'_SELF_REPORTED' FROM strategy_outcomes",
+            "SELECT 'LITERATURE',lit_id,problem_id,citation,checked_scope||' '||relation_to_problem||' '||url, retrieved_at,lit_id,'REPORTED_CITATION' FROM literature",
+            "SELECT 'LITERATURE_FACT',f.fact_id,l.problem_id,l.citation,f.statement||' '||f.locator||' '||f.limitations,f.created_at,f.lit_id,'REPORTED_EXTRACTION' FROM literature_facts f JOIN literature l ON l.lit_id=f.lit_id",
+            "SELECT 'SKILL',v.skill_version_id,NULL,s.name,v.definition_text||' '||v.failure_conditions,v.created_at,s.name||'@'||v.version,v.status FROM skill_versions v JOIN skills s ON s.skill_id=v.skill_id",
+        )
         if problem_id is not None:
-            sql += "problem_id=? AND "
-            params = (problem_id, *params)
-        sql += """(instr(lower(title),lower(?))>0 OR instr(lower(body),lower(?))>0)
-        ORDER BY created_at DESC,id LIMIT ? OFFSET ?"""
+            branches = branches[:-1]  # SKILL has a NULL problem_id.
+        where = ("problem_id=? AND " if problem_id is not None else "") + (
+            "(instr(lower(title),lower(?))>0 OR instr(lower(body),lower(?))>0)")
+        scope_args = (problem_id,) if problem_id is not None else ()
+        result_columns = "kind,id,problem_id,title,substr(body,1,1800) excerpt,reference,status,created_at"
+        sql = ("WITH knowledge AS (" + " UNION ALL ".join(branches) + ") SELECT "
+               + result_columns + " FROM knowledge WHERE " + where +
+               " ORDER BY created_at DESC,id LIMIT ? OFFSET ?")
+        params = (*scope_args,query,query,limit,offset)
         with svc.db.read_tx() as conn:
             from . import literal_index
             import sqlite3,time
@@ -353,6 +356,15 @@ def search_research_knowledge(svc, *, query, problem_id=None, limit=20, offset=0
                 fast,values=literal_index.candidates(conn,sql,params,query)
                 search_stage("plan",tick)
                 search_stage("direct" if fast==sql else "accelerated",tick)
+                if fast == sql:
+                    # Each CTE supplies the same aliases, even for computed bodies.
+                    columns = "(kind,id,problem_id,title,body,created_at,reference,status)"
+                    sources = [f"src{i}{columns} AS ({branch})" for i,branch in enumerate(branches)]
+                    pages = [f"SELECT * FROM (SELECT {result_columns} FROM src{i} WHERE {where} "
+                             "ORDER BY created_at DESC,id LIMIT ?)" for i in range(len(branches))]
+                    fast = ("WITH " + ",".join(sources) + " " + " UNION ALL ".join(pages) +
+                            " ORDER BY created_at DESC,id LIMIT ? OFFSET ?")
+                    values = (*scope_args,query,query,limit+offset)*len(branches) + (limit,offset)
                 if time.monotonic() >= deadline:
                     raise ConflictError("SEARCH_BUDGET_EXCEEDED: use titles_only or a narrower query")
                 try:
