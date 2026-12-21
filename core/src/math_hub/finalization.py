@@ -7,6 +7,7 @@ from .db import canonical_json, sha256_text, utc_now
 from .models import ConflictError, NotFoundError, PermissionBoundaryError, CertificationError
 from . import research_cycle, novelty, adversarial, attachments
 from .trusted_profile import current_profile
+from . import finalization_reads as _finalization_reads, snapshot_reads
 
 AUDIT_CHECKS = ("original_problem", "scope_quantifiers", "proof_gaps", "dependency_validity", "lane_findings", "counterexample_search")
 ALIGNMENT_CHECKS = ("original_problem", "candidate_to_formal", "quantifiers", "hypotheses", "definitions", "scope_and_conclusion", "counterexample_or_vacuity")
@@ -40,7 +41,7 @@ CREATE TABLE IF NOT EXISTS final_publication_approvals (
 """
 
 def _one(conn, sql, args):
-    row=research_cycle._row(conn, sql, args)
+    row=snapshot_reads.row(conn, sql, args)
     if row is None: raise NotFoundError("Finalization target not found")
     return dict(row)
 
@@ -553,20 +554,9 @@ def get_finalization_target(svc,archive_id,*,actor_id=None,attempt_limit=10,atte
         # immutable hashes remain exact; old attempts are compact summaries.
         result = _archive_status(svc,conn,archive_id,True,detail_attempt_id=attempt_id,trusted_cache={})
         if "attempts" in result:
-            attempts=result["attempts"]
-            if attempt_id is not None:
-                selected=next((x for x in attempts if x["attempt_id"]==attempt_id),None)
-                if selected is None:
-                    raise NotFoundError("Attempt does not belong to this archive")
-                result["selected_attempt"]=selected
-            # Deterministic newest-first pagination; never repeat the selected
-            # artifact body inside the compact list.
-            newest=list(reversed(attempts))
-            page=newest[attempt_offset:attempt_offset+attempt_limit]
-            result["attempts"]=[{k:v for k,v in item.items() if k not in ("formal_target","evidence","alignment_reviews")} for item in page]
-            result.update(attempt_count=len(attempts),attempt_offset=attempt_offset,
-                          next_attempt_offset=attempt_offset+len(page) if attempt_offset+len(page)<len(attempts) else None,
-                          attempt_detail_instruction="Use attempt_id in get_finalization_target to inspect one exact attempt. Use read_artifact for source and read_verification for job evidence.")
+            _finalization_reads.select_attempts(
+                result, attempt_id, attempt_offset, attempt_limit,
+            )
         elif attempt_id is not None:
             row=_one(conn,"SELECT attempt_id,formal_claim_id,formal_artifact_id,formal_hash,source_hash FROM formalization_attempts WHERE attempt_id=?",(attempt_id,))
             result["selected_attempt"]={**row,"status":"STALE","reason":result.get("reason",result["status"]),
@@ -583,10 +573,8 @@ def list_finalization_queue(svc,problem_id=None,limit=100,offset=0):
     if not isinstance(offset,int) or isinstance(offset,bool) or offset<0:
         raise ValueError("offset must be a nonnegative integer")
     with svc.db.read_tx() as conn:
-        conn.execute("PRAGMA query_only=ON")
-        if conn.execute("PRAGMA cache_size").fetchone()[0] == -2000:
-            conn.execute("PRAGMA cache_size=-16384")
-        with research_cycle._read_scope(conn):
+        _finalization_reads.prepare_listing(conn)
+        with snapshot_reads.read_scope(conn):
             return _queue_page(svc, conn, problem_id, limit, offset)
 
 
@@ -597,17 +585,7 @@ def _queue_page(svc, conn, problem_id, limit, offset):
     rows=conn.execute("SELECT archive_id FROM research_archives WHERE status='ARCHIVED_CANDIDATE_NOT_CERTIFIED'"
                       + clause + " ORDER BY created_at DESC,archive_id DESC LIMIT ? OFFSET ?",
                       (*args, limit, offset))
-    cache={}
-    result=[]
-    for r in rows:
-        item=_archive_status(svc,conn,r["archive_id"],trusted_cache=cache)
-        if "attempts" in item:
-            attempts=item["attempts"]
-            item["attempt_count"]=len(attempts)
-            item["attempts"]=[{k:v for k,v in a.items() if k!="alignment_reviews"} for a in reversed(attempts[-10:])]
-            item["next_attempt_offset"]=10 if len(attempts)>10 else None
-        result.append(item)
-    return result
+    return _finalization_reads.summarize_archives(svc, conn, rows, _archive_status)
 
 def require_certification(svc,conn,problem_id,claim_id=None):
     if adversarial.source(conn,problem_id): raise CertificationError("Audit findings cannot mark a discovery problem solved")
