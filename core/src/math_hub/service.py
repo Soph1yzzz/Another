@@ -11,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .trust_provenance import MAX_DEPENDENCY_DEPTH
+from .claim_dependencies import ClaimDependencies as _ClaimDependencies
+from .service_reads import ServiceReads as _ServiceReads
 from .db import HubDatabase, canonical_json, sha256_text, utc_now
 from .models import (
     AlignmentStatus,
@@ -37,7 +39,7 @@ def _parse_iso(ts: str) -> datetime:
     return datetime.fromisoformat(ts)
 
 
-class ResearchHubService:
+class ResearchHubService(_ClaimDependencies, _ServiceReads):
     def __init__(
         self,
         db: HubDatabase,
@@ -313,18 +315,6 @@ class ResearchHubService:
     # ------------------------------------------------------------------
     # State reading & catch-up (Chat-optimized compact view + change feed)
     # ------------------------------------------------------------------
-    def list_problems(self) -> list[dict[str, Any]]:
-        with self.db.read_tx() as conn:
-            rows = conn.execute(
-                """
-                SELECT problem_id, version, title, progress_status, solved_claim_id,
-                       novelty_status, publication_status, budget_limit, budget_reserved, budget_spent, updated_at,
-                         CASE WHEN EXISTS(SELECT 1 FROM audit_targets a WHERE a.problem_id=problems.problem_id) THEN 'ADVERSARIAL_AUDIT' ELSE 'DISCOVERY' END AS research_mode
-                FROM problems ORDER BY updated_at DESC
-                """
-            ).fetchall()
-            return [{**dict(r), "budget_enforced": False} for r in rows]
-
     def _state_tx(self, problem_id, *, certification=False):
         from contextlib import contextmanager
         @contextmanager
@@ -339,126 +329,6 @@ class ResearchHubService:
             with self.db.write_tx() as conn:
                 yield conn,True
         return tx()
-
-    def read_state(self, problem_id: str, *, compact: bool = True) -> dict[str, Any]:
-        with self._state_tx(problem_id,certification=True) as (conn,write):
-            if write: self._reap_expired_leases(conn, problem_id)
-            from . import finalization
-            if conn.execute("SELECT 1 FROM problems WHERE problem_id=? AND (solved_claim_id IS NOT NULL OR publication_status='APPROVED')",(problem_id,)).fetchone():
-                finalization._revoke_if_invalid(self,conn,problem_id)
-            prob = conn.execute(
-                "SELECT * FROM problems WHERE problem_id = ?", (problem_id,)
-            ).fetchone()
-            if prob is None:
-                raise NotFoundError(f"Problem not found: {problem_id}")
-
-            branches = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM branches WHERE problem_id = ? ORDER BY created_at ASC",
-                    (problem_id,),
-                ).fetchall()
-            ]
-            if compact:
-                claim_views = [
-                    {
-                        "claim_id": r[0],
-                        "version": r[1],
-                        "branch_id": r[2],
-                        "title": r[3],
-                        "math_result_kind": r[4],
-                        "formal_status": r[5],
-                        "alignment_status": r[6],
-                        "dependencies": [] if r[7]=="[]" else json.loads(r[7]),
-                        "actor_id": r[8],
-                    }
-                    for r in conn.execute(
-                        "SELECT claim_id,version,branch_id,title,math_result_kind,formal_status,"
-                        "alignment_status,dependencies_json,actor_id FROM claims "
-                        "WHERE problem_id = ? ORDER BY updated_at DESC, rowid ASC", (problem_id,)
-                    )
-                ]
-            else:
-                claim_views = [dict(r) for r in conn.execute(
-                    "SELECT * FROM claims WHERE problem_id = ? ORDER BY updated_at DESC, rowid ASC",
-                    (problem_id,),
-                )]
-            leases = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT lease_id, work_key, actor_id, session_id, fencing_token, budget_reserved, status, expires_at FROM work_leases WHERE problem_id = ? AND status IN ('ACTIVE', 'EXPIRED') ORDER BY updated_at DESC, rowid ASC LIMIT 20",
-                    (problem_id,),
-                ).fetchall()
-            ]
-            latest_event = conn.execute(
-                "SELECT COALESCE(MAX(event_id), 0) AS max_id FROM events WHERE problem_id = ?",
-                (problem_id,),
-            ).fetchone()["max_id"]
-
-            return {
-                "problem": {
-                    "problem_id": prob["problem_id"],
-                    "research_mode": "ADVERSARIAL_AUDIT" if conn.execute("SELECT 1 FROM audit_targets WHERE problem_id=?",(problem_id,)).fetchone() else "DISCOVERY",
-                    "version": prob["version"],
-                    "title": prob["title"],
-                    "source_ref": prob["source_ref"],
-                    "original_statement": prob["original_statement"],
-                    "goal": prob["goal"],
-                    "assumptions": json.loads(prob["assumptions_json"]),
-                    "allowed_axioms": json.loads(prob["allowed_axioms_json"]),
-                    "progress_status": prob["progress_status"],
-                    "solved_claim_id": prob["solved_claim_id"],
-                    "novelty_status": prob["novelty_status"],
-                    "publication_status": prob["publication_status"],
-                    "budget": {
-                        "enforced": False,
-                        "mode": "ACCOUNTING_ONLY",
-                        "available_is_informational": True,
-                        "limit": prob["budget_limit"],
-                        "reserved": prob["budget_reserved"],
-                        "spent": prob["budget_spent"],
-                        "available": max(
-                            0.0, prob["budget_limit"] - prob["budget_reserved"] - prob["budget_spent"]
-                        ),
-                    },
-                },
-                "latest_event_id": int(latest_event),
-                "branches": branches,
-                "claims": claim_views,
-                "leases": leases,
-            }
-
-    def read_changes(
-        self, problem_id: str, *, since_event_id: int = 0, limit: int = 100
-    ) -> dict[str, Any]:
-        with self.db.read_tx() as conn:
-            rows = conn.execute(
-                """
-                SELECT event_id, entity_type, entity_id, event_type, payload_json, actor_id, session_id, created_at
-                FROM events
-                WHERE problem_id = ? AND event_id > ?
-                ORDER BY event_id ASC
-                LIMIT ?
-                """,
-                (problem_id, int(since_event_id), max(1,min(500,int(limit)))),
-            ).fetchall()
-            events = []
-            last_id = int(since_event_id)
-            for r in rows:
-                last_id = int(r["event_id"])
-                events.append(
-                    {
-                        "event_id": last_id,
-                        "entity_type": r["entity_type"],
-                        "entity_id": r["entity_id"],
-                        "event_type": r["event_type"],
-                        "payload": json.loads(r["payload_json"]),
-                        "actor_id": r["actor_id"],
-                        "session_id": r["session_id"],
-                        "created_at": r["created_at"],
-                    }
-                )
-            return {"problem_id": problem_id, "last_event_id": last_id, "events": events}
 
     # ------------------------------------------------------------------
     # Branches & Claims (CAS + Conflict Branching + Dependency Invalidation)
@@ -964,28 +834,6 @@ class ResearchHubService:
             self._save_idempotency(conn, idempotency_key, "update_claim", actor_id, resp, request_hash)
             return resp
 
-    def compare_branches(
-        self, problem_id: str, branch_a: str, branch_b: str
-    ) -> dict[str, Any]:
-        with self.db.read_tx() as conn:
-            def _load(bid: str) -> dict[str, Any]:
-                b = conn.execute(
-                    "SELECT * FROM branches WHERE problem_id = ? AND branch_id = ?",
-                    (problem_id, bid),
-                ).fetchone()
-                if b is None:
-                    raise NotFoundError(f"Branch not found: {bid}")
-                cs = [
-                    dict(c)
-                    for c in conn.execute(
-                        "SELECT claim_id, version, title, formal_status, alignment_status, actor_id FROM claims WHERE branch_id = ?",
-                        (bid,),
-                    ).fetchall()
-                ]
-                return {"branch": dict(b), "claims": cs}
-
-            return {"branch_a": _load(branch_a), "branch_b": _load(branch_b)}
-
     # ------------------------------------------------------------------
     # Leases, Fencing Tokens, Budget Reservation & Result Commit
     # ------------------------------------------------------------------
@@ -1303,223 +1151,18 @@ class ResearchHubService:
                 uploads.consume(conn,upload_id,artifact_id)
             return resp
 
-    def list_incomplete_work(self, problem_id: str) -> dict[str, Any]:
-        with self._state_tx(problem_id) as (conn,write):
-            if write: self._reap_expired_leases(conn, problem_id)
-            leases = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM work_leases WHERE problem_id = ? AND status IN ('ACTIVE', 'EXPIRED') ORDER BY updated_at DESC",
-                    (problem_id,),
-                ).fetchall()
-            ]
-            jobs = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM verification_jobs WHERE problem_id = ? AND status IN ('QUEUED', 'RUNNING') ORDER BY created_at ASC",
-                    (problem_id,),
-                ).fetchall()
-            ]
-            return {"problem_id": problem_id, "incomplete_leases": leases, "pending_verification_jobs": jobs}
-
-    @staticmethod
-    def _legacy_version(conn, base, child, problem_id, history):
-        """Recover bare edges from ordered creation/update events, never wall time."""
-        def timeline(cid):
-            if cid not in history:
-                rows=conn.execute("""SELECT event_id,event_type,payload_json FROM events
-                    WHERE problem_id=? AND entity_type='claim' AND entity_id=?
-                    AND event_type IN ('CLAIM_PROPOSED','CONFLICT_BRANCHED','CLAIM_UPDATED')
-                    ORDER BY event_id""",(problem_id,cid)).fetchall()
-                versions=conn.execute("SELECT version FROM claim_revisions WHERE claim_id=? ORDER BY version",(cid,)).fetchall()
-                if not rows or len(rows)!=len(versions):
-                    raise ConflictError("Incomplete dependency history; explicit revision required")
-                for i,(event,revision) in enumerate(zip(rows,versions),1):
-                    payload=json.loads(event["payload_json"])
-                    v=1 if event["event_type"]=="CONFLICT_BRANCHED" else payload.get("version") if isinstance(payload,dict) else None
-                    if (i==1)==(event["event_type"]=="CLAIM_UPDATED") or type(v)!=int or v!=i or revision[0]!=i:
-                        raise ConflictError("Ambiguous dependency history; explicit revision required")
-                history[cid]=[r[0] for r in rows]
-            return history[cid]
-        from bisect import bisect_left
-        cid,version=base
-        order=timeline(cid)
-        if not 1<=version<=len(order): raise ConflictError("Unknown dependency base")
-        choice=bisect_left(timeline(child),order[version-1])
-        if not choice: raise ConflictError("No dependency revision at base event")
-        return choice
-
-    def _pin_dependencies(self,conn,refs,problem_id,*,base=None):
-        if not isinstance(refs,list): raise ValueError("Dependencies must be a list")
-        out=[]
-        history={}
-        for ref in refs:
-            if not isinstance(ref,str) or not ref or ref.count("@")>1: raise ValueError("Invalid dependency reference")
-            cid,sep,version=ref.partition("@")
-            row=conn.execute("SELECT version,problem_id FROM claims WHERE claim_id=?",(cid,)).fetchone()
-            if row is None: raise NotFoundError("Dependency missing")
-            if not sep and row["problem_id"]!=problem_id: raise ConflictError("Cross-problem dependency requires claim_id@version")
-            if sep and (not version.isascii() or not version.isdecimal() or int(version)<1): raise ValueError("Invalid pinned dependency version")
-            selected=int(version) if sep else (self._legacy_version(conn,base,cid,problem_id,history) if base else row["version"])
-            out.append(cid+"@"+str(selected))
-        return out
-
     def _dependency_snapshot(self, conn, claim_id: str | None, problem_id: str, *, budget=None, proposed=None, revision_cache=None, stats=None) -> dict[str, Any]:
-        snapshot = {}
-        visiting = set()
-        heights = {}
-        longest_child = {}
-        history={}
-        from .research_cycle import _row
         # Bound path length independently of traversal order or memo hits.
         max_depth=min(MAX_DEPENDENCY_DEPTH,getattr(budget,"max_depth",MAX_DEPENDENCY_DEPTH))
         from .trust_provenance import MAX_DEPENDENCY_EDGES, MAX_DEPENDENCY_NODES
         if proposed is None and not isinstance(claim_id,str):
             raise ValueError("Expected claim ID")
-        edges = 0
-        def load(ref, parent_problem, base):
-            if budget is not None:
-                budget.add_candidate()
-            cid, sep, version = ref.partition("@")
-            if cid in visiting:
-                raise ConflictError("Cyclic claim dependency")
-            if sep and cid in snapshot and version.isdecimal() and int(version) == snapshot[cid]["version"]:
-                return cid, None, None
-            # Passed only by a single read snapshot of the Next queue. Never
-            # reuse a legacy unversioned edge, a verdict, a height or a budget.
-            cached = revision_cache.get(ref) if sep and revision_cache is not None else None
-            if cached is not None:
-                row, rev = cached
-            else:
-                row = _row(conn, "SELECT version,content_hash,dependencies_json,problem_id FROM claims WHERE claim_id=?", (cid,))
-                if row is None:
-                    raise NotFoundError("Dependency missing")
-                if not sep and row["problem_id"] != parent_problem:
-                    raise ConflictError("Cross-problem dependency requires claim_id@version")
-                if sep:
-                    if not version.isdecimal() or int(version) < 1:
-                        raise ValueError("Invalid pinned dependency version")
-                    rev = _row(conn, "SELECT version,content_hash,dependencies_json FROM claim_revisions WHERE claim_id=? AND version=?", (cid, int(version)))
-                    if rev is None:
-                        raise NotFoundError("Pinned dependency revision missing")
-                elif base is not None:
-                    selected=self._legacy_version(conn,base,cid,parent_problem,history)
-                    rev=_row(conn, "SELECT version,content_hash,dependencies_json FROM claim_revisions WHERE claim_id=? AND version=?",(cid,selected))
-                    if rev is None: raise ConflictError("Missing historical dependency")
-                else:
-                    rev = row
-                if sep and revision_cache is not None and len(revision_cache) < 2048:
-                    revision_cache[ref] = (row, rev)
-            item = {"version": rev["version"], "hash": rev["content_hash"]}
-            if cid in snapshot:
-                if snapshot[cid] != item:
-                    raise ConflictError("Conflicting dependency revisions")
-                return cid, None, None
-            return cid, row, rev
-
-        # Explicit DFS. An exit frame validates the longest path even if a
-        # shared descendant was first reached by a shorter path.
-        if proposed is not None:
-            if claim_id is not None or any("@" not in r for r in proposed):
-                raise ValueError("Expected a new claim with pinned dependencies")
-            roots = proposed
-            visiting.add(None)
-        else:
-            roots = [claim_id]
-        if len(roots) > MAX_DEPENDENCY_EDGES:
-            raise ConflictError("Dependency edge budget exceeded")
-        stack = [(iter(roots), problem_id, None, None, 0)]
-        while stack:
-            it, parent, base, item, height = stack[-1]
-            ref = next(it, None)
-            if ref is None:
-                stack.pop()
-                if base is not None:
-                    cid = base[0]
-                    visiting.remove(cid)
-                    heights[cid] = height
-                    if cid != claim_id:
-                        snapshot[cid] = item
-                if not stack:
-                    break
-                child_height = height
-            else:
-                edges += 1
-                if edges > MAX_DEPENDENCY_EDGES + int(proposed is None):
-                    raise ConflictError("Dependency edge budget exceeded")
-                cid, row, rev = load(ref, parent, base)
-                if len(visiting) > max_depth:
-                    raise ConflictError(f"Dependency depth limit {max_depth} exceeded at {cid}")
-                if row is not None:
-                    if len(heights) + len(visiting) >= MAX_DEPENDENCY_NODES:
-                        raise ConflictError("Dependency node budget exceeded")
-                    children = json.loads(rev["dependencies_json"])
-                    if not isinstance(children,list) or any(not isinstance(z,str) or not z for z in children):
-                        raise ConflictError("Invalid stored dependency")
-                    visiting.add(cid)
-                    stack.append((iter(children),row["problem_id"],(cid,rev["version"]),
-                                  {"version":rev["version"],"hash":rev["content_hash"]},0))
-                    continue
-                child_height = heights[cid]
-            # The outer iterator for a real root is not itself a claim.
-            if len(stack)==1 and proposed is None:
-                continue
-            frame=stack[-1]
-            longest=max(frame[4],child_height+1)
-            if longest>max_depth:
-                raise ConflictError(f"Dependency depth limit {max_depth} exceeded via {cid}")
-            if stats is not None and longest > frame[4]:
-                longest_child[frame[2][0] if frame[2] is not None else None] = cid
-            stack[-1]=(*frame[:4],longest)
-        if stats is not None:
-            path=[]
-            current=claim_id
-            while current in longest_child:
-                current=longest_child[current]
-                path.append(f"{current}@{snapshot[current]['version']}")
-            stats.update(depth=len(path),longest_path=path,edges=edges-int(proposed is None),
-                         max_nodes=MAX_DEPENDENCY_NODES,max_edges=MAX_DEPENDENCY_EDGES)
-        return snapshot
-
-    def list_artifacts(self, problem_id: str, limit: int = 100, offset: int = 0) -> list[dict]:
-        with self.db.read_tx() as conn:
-            return [dict(r) for r in conn.execute("SELECT artifact_id, problem_id, claim_id, claim_version, branch_id, kind, title, content_hash, actor_id, created_at FROM artifacts WHERE problem_id=? ORDER BY created_at, artifact_id LIMIT ? OFFSET ?", (problem_id, max(1,min(limit,200)),max(0,offset)))]
-
-    def read_artifact(self, artifact_id: str, offset: int | None = None, limit: int = 12000) -> dict:
-        with self.db.read_tx() as conn:
-            row = conn.execute("SELECT * FROM artifacts WHERE artifact_id=?", (artifact_id,)).fetchone()
-            if row is None:
-                raise NotFoundError("Artifact not found")
-            from .attachments import checked_rows, manifest
-            result={**dict(row),"attachments":manifest(checked_rows(conn,row))}
-            if offset is not None:
-                if type(offset) is not int or offset<0 or type(limit) is not int or not 1<=limit<=24000:
-                    raise ValueError("Invalid artifact character page")
-                body=result["content"]
-                if offset>len(body): raise ValueError("Offset beyond artifact")
-                result["content"]=body[offset:offset+limit]
-                result.update(content_offset=offset,content_total_chars=len(body),
-                              next_content_offset=offset+limit if offset+limit<len(body) else None,
-                              content_is_page=True)
-            return result
-
-    def list_skills(self) -> list[dict]:
-        with self.db.read_tx() as conn:
-            return [dict(r) for r in conn.execute("SELECT * FROM skills ORDER BY name")]
-
-    def read_skill(self, name: str, version: int | None = None) -> dict:
-        with self.db.read_tx() as conn:
-            row = conn.execute("SELECT v.* FROM skill_versions v JOIN skills s ON s.skill_id=v.skill_id WHERE s.name=? AND v.version=COALESCE(?,s.active_version)", (name,version)).fetchone()
-            if row is None:
-                raise NotFoundError("Skill/version not found")
-            return dict(row)
-
-    def read_claim_revision(self, claim_id: str, version: int) -> dict:
-        with self.db.read_tx() as conn:
-            row = conn.execute("SELECT * FROM claim_revisions WHERE claim_id=? AND version=?", (claim_id,version)).fetchone()
-            if row is None:
-                raise NotFoundError("Claim revision not found")
-            return dict(row)
+        return self._walk_dependencies(
+            conn, claim_id, problem_id, budget=budget, proposed=proposed,
+            revision_cache=revision_cache, stats=stats, max_depth=max_depth,
+            MAX_DEPENDENCY_EDGES=MAX_DEPENDENCY_EDGES,
+            MAX_DEPENDENCY_NODES=MAX_DEPENDENCY_NODES,
+        )
 
     # ------------------------------------------------------------------
     # Verification Request & Read (AI cannot write FORMAL_VERIFIED!)
