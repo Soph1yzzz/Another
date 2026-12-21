@@ -1,6 +1,8 @@
 """Research completion is not a mathematical or publication certification."""
 import json
 import uuid
+from contextvars import ContextVar
+from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from .db import canonical_json, sha256_text, utc_now
 from .models import ConflictError, NotFoundError, PermissionBoundaryError
@@ -13,9 +15,40 @@ METHODS = ("INDEPENDENT_REASONING", "SAME_IMPLEMENTATION_REPLAY", "INDEPENDENT_I
 INSTRUCTIONS = "Another research hub. Join once per chat; retain your handle across reconnects. Optimize mathematical significance, not result count. Prefer general proofs, counterexamples, meaningful bounds, structural lemmas and transferable methods; save finite cases and negative results but do not mistake them for full solutions. Explore boldly, coordinate distinct branches and reserve_work. Cross-problem dependencies use claim_id@version; read exact revisions/artifacts. Save a complete artifact with commit_result, read get_lane_target, then request_lane_review and immediately call next_research_problem. REVIEW means independently review the exact target by a different researcher ID and report actual verification methods; ARCHIVE_READY means archive_research using the matching review. Use list_lane_queue to recover failed/stale reviews. Archive is NOT solved or publication approval. VOTE requires cast_research_vote on mathematical value and concrete new route; call next_research_problem again after voting. RESEARCH means explore; DISCOVER means survey and compare real sourced open problems before registration. While reviews or votes are pending work on other problems. Evidence from same implementation replay, independent implementation, distinct solvers, checked certificates and trusted formal proof are not equivalent. Do not fabricate verification, votes, reviews or identities. Preserve failures and partial results; propose_skill_change for transferable methods with tested scope, failure conditions and evaluation. Continue until the user stops or chat budget ends."
 INSTRUCTIONS += " v2.8 Research portfolio: " + discovery.INSTRUCTION + " Use get_research_portfolio to understand concentration. DISCOVER stage COMPARE means record_discovery_survey, then register_problem with the selected discovery_survey_id if any. Stage REGISTER_SELECTED means register that exact candidate. Never lower mathematical quality for diversity; existing studies, review and active computations retain priority."
 
+# Cache immutable SQLite rows only inside a single read-only Next preparation.
+# Never cache trust decisions or carry rows into a retry or write transaction.
+_next_rows = ContextVar("next_rows", default=None)
+
+
+@contextmanager
+def _read_scope(conn):
+    token = _next_rows.set((conn, {}) if conn.in_transaction and
+                           conn.execute("PRAGMA query_only").fetchone()[0] else None)
+    try:
+        yield
+    finally:
+        _next_rows.reset(token)
+
+
+def _row(conn, sql, args):
+    scope = _next_rows.get()
+    if scope is None or scope[0] is not conn:
+        return conn.execute(sql, args).fetchone()
+    rows = scope[1]
+    key = (sql, args)
+    if key not in rows:
+        row = conn.execute(sql, args).fetchone()
+        if row is not None and len(rows) < 512 and sum(
+            len(v) for v in row if isinstance(v, (str, bytes))
+        ) <= 16384:
+            rows[key] = row
+        return row
+    return rows[key]
+
+
 def _target(svc, conn, claim_id, artifact_id, *, full_attachments=True,budget=None,revision_cache=None):
-    c = conn.execute("SELECT * FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
-    a = conn.execute("SELECT * FROM artifacts WHERE artifact_id=?", (artifact_id,)).fetchone()
+    c = _row(conn, "SELECT * FROM claims WHERE claim_id=?", (claim_id,))
+    a = _row(conn, "SELECT * FROM artifacts WHERE artifact_id=?", (artifact_id,))
     if c is None or a is None:
         raise NotFoundError("Claim or artifact not found")
     if a["claim_id"] != claim_id or a["claim_version"] != c["version"] or a["problem_id"] != c["problem_id"]:
@@ -24,12 +57,12 @@ def _target(svc, conn, claim_id, artifact_id, *, full_attachments=True,budget=No
         raise ConflictError("Empty or invalid artifact")
     if full_attachments: attachments.checked_rows(conn,a)
     else: attachments.checked_manifest(conn,a)
-    p = conn.execute("SELECT * FROM problems WHERE problem_id=?", (c["problem_id"],)).fetchone()
-    rev = conn.execute("SELECT actor_id FROM claim_revisions WHERE claim_id=? AND version=?", (claim_id,c["version"])).fetchone()
+    p = _row(conn, "SELECT * FROM problems WHERE problem_id=?", (c["problem_id"],))
+    rev = _row(conn, "SELECT actor_id FROM claim_revisions WHERE claim_id=? AND version=?", (claim_id,c["version"]))
     author = rev["actor_id"] if rev else c["actor_id"]
     dep = svc._dependency_snapshot(conn, claim_id, c["problem_id"],budget=budget,
                                    **({"revision_cache":revision_cache} if revision_cache is not None else {}))
-    b = conn.execute("SELECT * FROM branches WHERE branch_id=?", (c["branch_id"],)).fetchone() if c["branch_id"] else None
+    b = _row(conn, "SELECT * FROM branches WHERE branch_id=?", (c["branch_id"],)) if c["branch_id"] else None
     # Bind immutable mathematical content, not transient verification or progress state.
     target = {"problem": {k:p[k] for k in ("problem_id","version","title","source_ref","original_statement","scope","goal","assumptions_json","allowed_axioms_json")},
               "claim":{k:c[k] for k in ("claim_id","version","title","statement","formal_statement","assumptions_json","dependencies_json","math_result_kind","content_hash","branch_id")},
@@ -165,7 +198,7 @@ def list_lane_queue(svc, problem_id=None, limit=100, offset=0):
 def archive_research(svc, *, claim_id, artifact_id, expected_target_hash, review_id, disposition, actor_id, session_id):
     if disposition not in ("PROOF_CANDIDATE","STALLED"):
         raise ValueError("Archive is PROOF_CANDIDATE or STALLED, never SOLVED")
-    with svc.db.write_tx() as conn:
+    def prepare(conn):
         t,h=_target(svc,conn,claim_id,artifact_id)
         adversarial.require_candidate(t,disposition)
         if h!=expected_target_hash:
@@ -192,7 +225,7 @@ def archive_research(svc, *, claim_id, artifact_id, expected_target_hash, review
         existing=conn.execute("SELECT archive_id FROM research_archives WHERE target_hash=? AND status=?",(h,archive_status)).fetchone()
         if existing:
             current=governance.latest(conn,t["problem"]["problem_id"])
-            return {"archive_id":existing["archive_id"],"status":archive_status,"next_action":"next_research_problem","round_id":current["round_id"] if current else None,"closure_deferred":current is None}
+            return True, {"archive_id":existing["archive_id"],"status":archive_status,"next_action":"next_research_problem","round_id":current["round_id"] if current else None,"closure_deferred":current is None}
         nov=novelty.assessment(conn,h)
         if novelty.enabled() and disposition=="PROOF_CANDIDATE" and nov["status"]!="REVIEWED":
             raise ConflictError("Exact proof target requires author's novelty report and independent novelty review before archiving. Use submit_novelty_report/review_novelty; UNCERTAIN is allowed, never certified.")
@@ -205,7 +238,20 @@ def archive_research(svc, *, claim_id, artifact_id, expected_target_hash, review
         snapshot["reported_verification_methods"]=json.loads(methods["methods_json"]) if methods else {}
         snapshot["reported_methods_are_not_trusted_certification"]=True
         snapshot["review_relationship"]=review_relationship(t["author_actor_id"],r["reviewer_actor_id"])
-        conn.execute("INSERT INTO research_archives VALUES (?,?,?,?,?,?,?,?,?,?)",(aid,pid,claim_id,artifact_id,h,archive_status,canonical_json(snapshot),review_id,actor_id,utc_now()))
+        return False, (t, h, r, archive_status, nov, aid, pid, canonical_json(snapshot))
+
+    # Only consume the plan under the same connection's version fence.
+    # A competing review, revocation or dependency update invalidates it.
+    plans = []
+    with svc.db.prepared_write_tx(
+        prepare, lambda _, plan: plans.append(plan), retries=2,
+        require_prepared=True, conflict="ARCHIVE_SNAPSHOT_CHANGED",
+    ) as conn:
+        replay, plan = plans[0]
+        if replay:
+            return plan
+        t, h, r, archive_status, nov, aid, pid, encoded = plan
+        conn.execute("INSERT INTO research_archives VALUES (?,?,?,?,?,?,?,?,?,?)",(aid,pid,claim_id,artifact_id,h,archive_status,encoded,review_id,actor_id,utc_now()))
         from . import archive_storage
         if archive_storage.enabled():
             row=conn.execute("SELECT archive_id,snapshot_json FROM research_archives WHERE archive_id=?",(aid,)).fetchone()
@@ -287,6 +333,10 @@ def next_research_problem(svc, *, actor_id, session_id, context="off", known_sna
     prepared_archives = None
     deadline = time.monotonic()+35
     def prepare(conn):
+        with _read_scope(conn):
+            return scan(conn)
+
+    def scan(conn):
         # Private, per-connection page cache. Bound repeated reads of claims
         # and attachments without extending the 60-second advisory lifetime.
         if conn.execute("PRAGMA cache_size").fetchone()[0] == -2000:
@@ -295,6 +345,8 @@ def next_research_problem(svc, *, actor_id, session_id, context="off", known_sna
             raise ConflictError("NEXT_PREPARE_BUDGET: no new assignment")
         entries=[]
         for entry in _queue_entries(svc,conn,include_archived=False,revision_cache={}):
+            if time.monotonic()>deadline:
+                raise ConflictError("NEXT_PREPARE_BUDGET: no new assignment")
             entries.append(entry)
             if len(entries)>2048:
                 raise ConflictError("NEXT_LANE_BUDGET: no new assignment")
