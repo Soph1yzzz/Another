@@ -1370,6 +1370,7 @@ class ResearchHubService:
         heights = {}
         longest_child = {}
         history={}
+        from .research_cycle import _row
         # Bound path length independently of traversal order or memo hits.
         max_depth=min(MAX_DEPENDENCY_DEPTH,getattr(budget,"max_depth",MAX_DEPENDENCY_DEPTH))
         from .trust_provenance import MAX_DEPENDENCY_EDGES, MAX_DEPENDENCY_NODES
@@ -1390,7 +1391,7 @@ class ResearchHubService:
             if cached is not None:
                 row, rev = cached
             else:
-                row = conn.execute("SELECT version,content_hash,dependencies_json,problem_id FROM claims WHERE claim_id=?", (cid,)).fetchone()
+                row = _row(conn, "SELECT version,content_hash,dependencies_json,problem_id FROM claims WHERE claim_id=?", (cid,))
                 if row is None:
                     raise NotFoundError("Dependency missing")
                 if not sep and row["problem_id"] != parent_problem:
@@ -1398,12 +1399,12 @@ class ResearchHubService:
                 if sep:
                     if not version.isdecimal() or int(version) < 1:
                         raise ValueError("Invalid pinned dependency version")
-                    rev = conn.execute("SELECT version,content_hash,dependencies_json FROM claim_revisions WHERE claim_id=? AND version=?", (cid, int(version))).fetchone()
+                    rev = _row(conn, "SELECT version,content_hash,dependencies_json FROM claim_revisions WHERE claim_id=? AND version=?", (cid, int(version)))
                     if rev is None:
                         raise NotFoundError("Pinned dependency revision missing")
                 elif base is not None:
                     selected=self._legacy_version(conn,base,cid,parent_problem,history)
-                    rev=conn.execute("SELECT version,content_hash,dependencies_json FROM claim_revisions WHERE claim_id=? AND version=?",(cid,selected)).fetchone()
+                    rev=_row(conn, "SELECT version,content_hash,dependencies_json FROM claim_revisions WHERE claim_id=? AND version=?",(cid,selected))
                     if rev is None: raise ConflictError("Missing historical dependency")
                 else:
                     rev = row

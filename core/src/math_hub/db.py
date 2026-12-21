@@ -414,6 +414,15 @@ CREATE INDEX IF NOT EXISTS idx_leases_recent ON work_leases(problem_id, updated_
 CREATE INDEX IF NOT EXISTS idx_vjobs_recent ON verification_jobs(status,finished_at DESC,job_id DESC,requested_by);
 CREATE INDEX IF NOT EXISTS idx_vjobs_status ON verification_jobs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_vjobs_artifact_order ON verification_jobs(claim_id,artifact_id,created_at,status);
+-- Archive snapshots can span thousands of overflow pages. Dispatch checks
+-- the live source via its immutable references, never the saved JSON copy.
+CREATE INDEX IF NOT EXISTS idx_archive_source_refs
+  ON research_archives(archive_id,status,problem_id,claim_id,artifact_id,target_hash,review_id);
+CREATE INDEX IF NOT EXISTS idx_archive_problem_page
+  ON research_archives(problem_id,status,created_at,archive_id);
+CREATE INDEX IF NOT EXISTS idx_claim_history_order
+  ON events(problem_id,entity_id,event_id)
+  WHERE entity_type='claim' AND event_type IN ('CLAIM_PROPOSED','CONFLICT_BRANCHED','CLAIM_UPDATED');
 CREATE INDEX IF NOT EXISTS idx_archive_claim_status_order ON research_archives(claim_id,status,archive_id);
 CREATE INDEX IF NOT EXISTS idx_evidence_artifact_hash ON verification_evidence(artifact_hash,verdict,created_at);
 CREATE INDEX IF NOT EXISTS idx_evidence_artifact_order ON verification_evidence(claim_id,claim_version,artifact_id,created_at);

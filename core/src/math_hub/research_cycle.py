@@ -15,14 +15,14 @@ METHODS = ("INDEPENDENT_REASONING", "SAME_IMPLEMENTATION_REPLAY", "INDEPENDENT_I
 INSTRUCTIONS = "Another research hub. Join once per chat; retain your handle across reconnects. Optimize mathematical significance, not result count. Prefer general proofs, counterexamples, meaningful bounds, structural lemmas and transferable methods; save finite cases and negative results but do not mistake them for full solutions. Explore boldly, coordinate distinct branches and reserve_work. Cross-problem dependencies use claim_id@version; read exact revisions/artifacts. Save a complete artifact with commit_result, read get_lane_target, then request_lane_review and immediately call next_research_problem. REVIEW means independently review the exact target by a different researcher ID and report actual verification methods; ARCHIVE_READY means archive_research using the matching review. Use list_lane_queue to recover failed/stale reviews. Archive is NOT solved or publication approval. VOTE requires cast_research_vote on mathematical value and concrete new route; call next_research_problem again after voting. RESEARCH means explore; DISCOVER means survey and compare real sourced open problems before registration. While reviews or votes are pending work on other problems. Evidence from same implementation replay, independent implementation, distinct solvers, checked certificates and trusted formal proof are not equivalent. Do not fabricate verification, votes, reviews or identities. Preserve failures and partial results; propose_skill_change for transferable methods with tested scope, failure conditions and evaluation. Continue until the user stops or chat budget ends."
 INSTRUCTIONS += " v2.8 Research portfolio: " + discovery.INSTRUCTION + " Use get_research_portfolio to understand concentration. DISCOVER stage COMPARE means record_discovery_survey, then register_problem with the selected discovery_survey_id if any. Stage REGISTER_SELECTED means register that exact candidate. Never lower mathematical quality for diversity; existing studies, review and active computations retain priority."
 
-# Cache immutable SQLite rows only inside a single read-only Next preparation.
+# Only raw SQLite rows from a single read-only preparation or listing.
 # Never cache trust decisions or carry rows into a retry or write transaction.
 _next_rows = ContextVar("next_rows", default=None)
 
 
 @contextmanager
 def _read_scope(conn):
-    token = _next_rows.set((conn, {}) if conn.in_transaction and
+    token = _next_rows.set((conn, {}, {}) if conn.in_transaction and
                            conn.execute("PRAGMA query_only").fetchone()[0] else None)
     try:
         yield
@@ -34,13 +34,16 @@ def _row(conn, sql, args):
     scope = _next_rows.get()
     if scope is None or scope[0] is not conn:
         return conn.execute(sql, args).fetchone()
-    rows = scope[1]
+    # Narrow repeated dependency reads have their own bounded cache so that
+    # scanning many distinct artifacts cannot evict the shared graph.
+    narrow = sql.startswith("SELECT version,content_hash,dependencies_json")
+    rows = scope[2 if narrow else 1]
     key = (sql, args)
     if key not in rows:
         row = conn.execute(sql, args).fetchone()
-        if row is not None and len(rows) < 512 and sum(
+        if row is not None and len(rows) < (2048 if narrow else 512) and sum(
             len(v) for v in row if isinstance(v, (str, bytes))
-        ) <= 16384:
+        ) <= (2048 if narrow else 16384):
             rows[key] = row
         return row
     return rows[key]
@@ -309,6 +312,19 @@ def read_next_receipt(svc, *, actor_id, raw_key):
         conn.execute("PRAGMA query_only=ON")
         return _read_next_receipt(conn,actor_id=actor_id,key=key)
 
+def _pending_review(entries, actor_id, preferred_task=None, peers=()):
+    for q,authors in entries:
+        if q["status"]=="NOVELTY_REVIEW_REQUIRED" and actor_id not in authors:
+            if preferred_task and peers-set(authors):
+                continue
+            return {"action":"NOVELTY_REVIEW",**q,"report_id":q["novelty_report_id"],"expected_target_hash":q["target_hash"],"instruction":"Independently search and compare the exact theorem against prior work. Record your own add_literature sources and review_novelty; uncertainty is legitimate."}
+        if q["status"] in ("QUEUED","REVIEW_RECEIVED") and actor_id not in authors and not any(r["reviewer_actor_id"]==actor_id for r in q["reviews"]):
+            if preferred_task and peers-set(authors)-{r["reviewer_actor_id"] for r in q["reviews"]}:
+                continue
+            return {"action":"REVIEW",**q,"required_tools":["get_lane_target","record_lane_review"],"instruction":"Read get_lane_target and independently record_lane_review. Report actual methods and limitations; do not self-review. Continue via next_research_problem."}
+    return None
+
+
 def next_research_problem(svc, *, actor_id, session_id, context="off", known_snapshot=None, received_offer_id=None, idempotency_key=None):
     from . import v4_trials
     from . import archive_cache
@@ -359,6 +375,10 @@ def next_research_problem(svc, *, actor_id, session_id, context="off", known_sna
             for row,authors in entries
         ):
             return entries,[]
+        # Only a proof specialist can bypass an available independent review.
+        # Recheck the preference before using this short preparation.
+        if actor_id not in research_priority.preferred_ids() and _pending_review(entries, actor_id):
+            return entries, (None, [])
         summaries=[]
         size=0
         key=archive_cache.policy_key(svc,conn)
@@ -375,6 +395,10 @@ def next_research_problem(svc, *, actor_id, session_id, context="off", known_sna
         prepared_lane,plan=prepared
         if plan:
             key,prepared_archives=plan
+            if key is None:
+                if actor_id in research_priority.preferred_ids():
+                    raise ConflictError("NEXT_SNAPSHOT_CHANGED: priority changed")
+                return
             if time.monotonic()>deadline or key!=archive_cache.policy_key(svc,conn):
                 raise ConflictError("NEXT_SNAPSHOT_CHANGED: no new assignment")
     staged=[]
@@ -456,15 +480,9 @@ def _next_research_problem(svc,conn,actor_id,session_id,now,*,prepared_lane=None
             candidate=team.dispatch(svc,conn,actor_id,now)
             if candidate and candidate["action"]=="RESEARCH":
                 preferred_task=candidate
-    for q,authors in entries:
-        if q["status"]=="NOVELTY_REVIEW_REQUIRED" and actor_id not in authors:
-            if preferred_task and peers-set(authors):
-                continue
-            return {"action":"NOVELTY_REVIEW",**q,"report_id":q["novelty_report_id"],"expected_target_hash":q["target_hash"],"instruction":"Independently search and compare the exact theorem against prior work. Record your own add_literature sources and review_novelty; uncertainty is legitimate."}
-        if q["status"] in ("QUEUED","REVIEW_RECEIVED") and actor_id not in authors and not any(r["reviewer_actor_id"]==actor_id for r in q["reviews"]):
-            if preferred_task and peers-set(authors)-{r["reviewer_actor_id"] for r in q["reviews"]}:
-                continue
-            return {"action":"REVIEW",**q,"required_tools":["get_lane_target","record_lane_review"],"instruction":"Read get_lane_target and independently record_lane_review. Report actual methods and limitations; do not self-review. Continue via next_research_problem."}
+    review = _pending_review(entries, actor_id, preferred_task, peers)
+    if review is not None:
+        return review
     team_task=preferred_task or team.dispatch(svc,conn,actor_id,now)
     if team_task and team_task["action"] in ("TEAM_PROPOSE","TEAM_VOTE"): return team_task
     if team.enabled():

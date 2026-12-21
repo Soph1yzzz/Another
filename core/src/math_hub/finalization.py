@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS final_publication_approvals (
 """
 
 def _one(conn, sql, args):
-    row=conn.execute(sql,args).fetchone()
+    row=research_cycle._row(conn, sql, args)
     if row is None: raise NotFoundError("Finalization target not found")
     return dict(row)
 
@@ -82,7 +82,8 @@ def _lane_negative(conn,cid,artifact_id,archive_id=None):
     return False
 
 def _source(svc,conn,archive_id,*,full_attachments=True,budget=None):
-    a=_one(conn,"SELECT * FROM research_archives WHERE archive_id=?",(archive_id,))
+    a=_one(conn, """SELECT archive_id,status,problem_id,claim_id,artifact_id,target_hash,review_id
+        FROM research_archives INDEXED BY idx_archive_source_refs WHERE archive_id=?""", (archive_id,))
     if a["status"]!="ARCHIVED_CANDIDATE_NOT_CERTIFIED": raise ConflictError("Not a proof candidate archive")
     _require_human_clear(conn,a["claim_id"])
     t,h=research_cycle._target(svc,conn,a["claim_id"],a["artifact_id"],full_attachments=full_attachments,budget=budget)
@@ -582,18 +583,31 @@ def list_finalization_queue(svc,problem_id=None,limit=100,offset=0):
     if not isinstance(offset,int) or isinstance(offset,bool) or offset<0:
         raise ValueError("offset must be a nonnegative integer")
     with svc.db.read_tx() as conn:
-        rows=conn.execute("SELECT archive_id FROM research_archives WHERE status='ARCHIVED_CANDIDATE_NOT_CERTIFIED' AND (? IS NULL OR problem_id=?) ORDER BY created_at DESC,archive_id DESC LIMIT ? OFFSET ?",(problem_id,problem_id,limit,offset))
-        cache={}
-        result=[]
-        for r in rows:
-            item=_archive_status(svc,conn,r["archive_id"],trusted_cache=cache)
-            if "attempts" in item:
-                attempts=item["attempts"]
-                item["attempt_count"]=len(attempts)
-                item["attempts"]=[{k:v for k,v in a.items() if k!="alignment_reviews"} for a in reversed(attempts[-10:])]
-                item["next_attempt_offset"]=10 if len(attempts)>10 else None
-            result.append(item)
-        return result
+        conn.execute("PRAGMA query_only=ON")
+        if conn.execute("PRAGMA cache_size").fetchone()[0] == -2000:
+            conn.execute("PRAGMA cache_size=-16384")
+        with research_cycle._read_scope(conn):
+            return _queue_page(svc, conn, problem_id, limit, offset)
+
+
+def _queue_page(svc, conn, problem_id, limit, offset):
+    # Select a covering index for either global or per-problem pages.
+    clause = "" if problem_id is None else " AND problem_id=?"
+    args = () if problem_id is None else (problem_id,)
+    rows=conn.execute("SELECT archive_id FROM research_archives WHERE status='ARCHIVED_CANDIDATE_NOT_CERTIFIED'"
+                      + clause + " ORDER BY created_at DESC,archive_id DESC LIMIT ? OFFSET ?",
+                      (*args, limit, offset))
+    cache={}
+    result=[]
+    for r in rows:
+        item=_archive_status(svc,conn,r["archive_id"],trusted_cache=cache)
+        if "attempts" in item:
+            attempts=item["attempts"]
+            item["attempt_count"]=len(attempts)
+            item["attempts"]=[{k:v for k,v in a.items() if k!="alignment_reviews"} for a in reversed(attempts[-10:])]
+            item["next_attempt_offset"]=10 if len(attempts)>10 else None
+        result.append(item)
+    return result
 
 def require_certification(svc,conn,problem_id,claim_id=None):
     if adversarial.source(conn,problem_id): raise CertificationError("Audit findings cannot mark a discovery problem solved")
