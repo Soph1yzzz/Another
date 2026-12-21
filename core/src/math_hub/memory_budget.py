@@ -208,6 +208,23 @@ def post_run_reclaim_mb(available_mb, parallel):
     return None
 
 
+MAX_RETRY_GAP_MB = 5632
+
+
+def retry_reclaim_mb(memory_mb, available_mb, waits):
+    """One targeted attempt on every fourth miss, keeping at least 3.25 GiB warm.
+
+    A cold host with no guest cache must still wait. Never use this estimate
+    to grant admission. The helper checks guest capacity before giving advice.
+    """
+    if memory_mb not in (8192, 12288) or not available_mb or waits < 4 or waits % 4:
+        return None
+    gap = serial_host_floor_mb(memory_mb) - available_mb
+    if 0 < gap <= MAX_RETRY_GAP_MB:
+        return gap + CACHE_HEADROOM_MB
+    return None
+
+
 def bounded_reclaim_mb(memory_mb, available_mb):
     """Never flush a profile for a speculative large-lane probe."""
     if available_mb is None:

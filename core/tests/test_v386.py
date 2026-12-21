@@ -144,7 +144,7 @@ def test_module_cache_filesystem_hardening():
     script="""import sys,tempfile
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
-from isolated_lean import copy_module,publish_cache,private_cache_root,cache_has_capacity
+from isolated_lean import copy_module,publish_cache,private_cache_root,cache_has_capacity,record_verified_module
 with tempfile.TemporaryDirectory() as tmp:
     home=Path(tmp)
     root=private_cache_root(home,'a'*64)
@@ -161,13 +161,25 @@ with tempfile.TemporaryDirectory() as tmp:
     except OSError: pass
     else: raise AssertionError('nonempty immutable cache was overwritten')
     cache_file=root/key/(name+'.olean')
+    assert record_verified_module(root,key,src,name,hashes)=='matched'
+    cache_file.write_bytes(b'tamper')
+    try: record_verified_module(root,key,src,name,hashes)
+    except RuntimeError: pass
+    else: raise AssertionError('mismatched bytes accepted')
+    assert cache_file.read_bytes()==b'tamper'
     cache_file.unlink();cache_file.symlink_to(file)
     retry=home/'retry';retry.mkdir()
     try: copy_module(root/key,retry,name,hashes)
     except OSError: pass
     else: raise AssertionError('symlink accepted')
     for i in range(256): (root/format(i,'064x')).mkdir()
-    assert not cache_has_capacity(root,'d'*64,1)
+    assert cache_has_capacity(root,'d'*64,1)
+    assert not cache_has_capacity(root,'d'*64,2*1024**3+1)
+    assert record_verified_module(root,'d'*64,src,name,hashes)=='published'
+    for i in range(256,1022): (root/format(i,'064x')).mkdir()
+    assert not cache_has_capacity(root,'e'*64,1)
+    assert record_verified_module(root,'d'*64,src,name,hashes)=='matched'
+    assert record_verified_module(root,'e'*64,src,name,hashes)=='capacity'
 """
     subprocess.run(cmd+["-c",script,str(helper)],check=True,timeout=30)
 

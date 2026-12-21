@@ -159,6 +159,30 @@ def publish_cache(root,key,source,name,hashes):
         copy_module(source,stage,name,hashes)
         os.rename(stage,root/key)
 
+# Both bounds apply. Existing immutable entries never get replaced.
+MODULE_ENTRY_LIMIT = 1024
+MODULE_BYTE_LIMIT = 2 * 1024**3
+
+
+def record_verified_module(root, key, source, name, hashes):
+    """Called only after full independent module verification in this run."""
+    dest = root / key
+    if not os.path.lexists(dest):
+        if not cache_has_capacity(root, key, sum((source/n).stat().st_size for n in hashes)):
+            return "capacity"
+        try:
+            publish_cache(root, key, source, name, hashes)
+            return "published"
+        except OSError:
+            if not os.path.lexists(dest):
+                raise
+    # A previous run may have timed out before the host signed its manifest.
+    # Compare every file with fresh output. Never import unsigned cached bytes.
+    with tempfile.TemporaryDirectory(prefix=".compare-", dir=root) as tmp:
+        copy_module(dest, Path(tmp), name, hashes)
+    return "matched"
+
+
 def cache_has_capacity(root, key, incoming_bytes):
     """Best-effort per-database bound; verification itself never requires caching."""
     total=0
@@ -173,9 +197,9 @@ def cache_has_capacity(root, key, incoming_bytes):
             for file in entry.iterdir():
                 if not file.is_symlink() and file.is_file():
                     total+=file.stat().st_size
-            if entries>=256 or total+incoming_bytes>2*1024**3:
+            if entries>=MODULE_ENTRY_LIMIT or total+incoming_bytes>MODULE_BYTE_LIMIT:
                 return False
-        return incoming_bytes<=2*1024**3
+        return incoming_bytes<=MODULE_BYTE_LIMIT
     except OSError:
         return False
 
@@ -610,6 +634,10 @@ def reclaim_profile_cache(home=None, *, target_mb=None):
     if before is None or before<GUEST_CACHE_MIN_MB:
         return {**result,"status":"SKIPPED_LOW_OR_UNKNOWN_CACHE"}
     home=Path(home or Path.home()).resolve()
+    if target_mb is not None:
+        from memory_budget import WARM_FLOOR_MB
+        if target_mb > WARM_FLOOR_MB and before < target_mb + WARM_FLOOR_MB:
+            return {**result,"status":"SKIPPED_LOW_OR_UNKNOWN_CACHE"}
     slots=reserve_maintenance(home)
     if slots is None: return {**result,"status":"SKIPPED_BUSY"}
     try:
@@ -812,11 +840,13 @@ def main() -> None:
                     return
                 hashes={n:digest(dep_dir/n) for n in files_for(name) if (dep_dir/n).is_file()}
                 if cache_root is None: continue
-                if not cache_has_capacity(cache_root,key,sum((dep_dir/n).stat().st_size for n in hashes)):
-                    diagnostics.append({"stage":"trusted_module_cache_capacity","module":name})
-                    continue
                 try:
-                    publish_cache(cache_root,key,dep_dir,name,hashes)
+                    outcome = record_verified_module(cache_root, key, dep_dir, name, hashes)
+                    if outcome == "capacity":
+                        diagnostics.append({"stage":"trusted_module_cache_capacity","module":name})
+                        continue
+                    if outcome == "matched":
+                        diagnostics.append({"stage":"trusted_module_cache_recovered","module":name})
                     records.append({"cache_key":key,"hashes":hashes})
                 except (OSError,RuntimeError):
                     diagnostics.append({"stage":"trusted_module_cache_write_unavailable","module":name})

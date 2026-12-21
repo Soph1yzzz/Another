@@ -214,6 +214,10 @@ def _observe_attempt(db, kind, ref, ready, started, tick, memory, result, retry)
                    peak_kib=max((x.get("peak_tree_rss_kib",0) for x in stages),default=0),
                    exit_code=result.exit_code, timed_out=result.timed_out)
         # Explicit allowlist: no source, raw error or identity in diagnostics.
+        for event in ("hit", "capacity", "recovered", "write_unavailable"):
+            count = sum(x.get("stage") == "trusted_module_cache_" + event for x in stages)
+            if count:
+                row["module_cache_" + event] = count
         for stage in stages:
             if stage.get("stage")=="placement" and stage.get("reason") in ("exclusive","retry","mathlib","baseline"):
                 row["placement"]=stage["reason"]
@@ -398,7 +402,7 @@ def _settle_headroom(available, memory_mb, parallel):
     return available
 
 
-def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: int = 120, formal_statement: str = "", *, modules=(), cache_namespace=None, memory_mb=4096, exclusive=False) -> LeanRunResult:
+def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: int = 120, formal_statement: str = "", *, modules=(), cache_namespace=None, memory_mb=4096, exclusive=False, prior_waits=0) -> LeanRunResult:
     """Compile candidate and independently check type/axioms in mandatory sandbox."""
     try:
         _,expected,checker=_prepare_lean(lean_source,target_declaration,formal_statement,permitted_modules={m["name"] for m in modules})
@@ -431,6 +435,9 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
         if guarded and (available is None or available < required):
             # Defer distant probes without touching the next job's pages.
             target = bounded_reclaim_mb(memory_mb, available)
+            if target is None:
+                from .memory_budget import retry_reclaim_mb
+                target = retry_reclaim_mb(memory_mb, available, prior_waits)
             if os.environ.get("MATH_HUB_WSL_CACHE_ADVICE") == "1":
                 if target:
                     advice.append(_wsl_cache_advice(cmd, available, target_mb=target, bounded=True))
@@ -444,6 +451,9 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
             if memory_mb>=8192 and parallel==1:
                 from .io_pressure import defer_heavy
                 defer_heavy(memory_mb=memory_mb, minimum_mb=required)
+                if memory_mb == 12288 and prior_waits >= 8:
+                    from .io_pressure import defer_distant_retry
+                    defer_distant_retry()
             return LeanRunResult(127,"","Verifier admission deferred: insufficient host RAM","unavailable",
                 unavailable=True,resource_kind="ADMISSION_WAIT",
                 diagnostics=advice+[{"stage":"host_admission","memory_mb":memory_mb,"host_available_mb":available,"required_mb":required}])
@@ -763,6 +773,8 @@ class TrustedLeanVerifier:
                 memory_mb=validate_memory_tier(history[-1].get("next_memory_mb",initial_memory) if history else initial_memory)
                 memory_kwargs={"memory_mb":memory_mb} if memory_mb!=MEMORY_TIERS[0] else {}
                 if job_dict["exclusive_mb"] is not None:memory_kwargs["exclusive"]=True
+                if history and history[-1].get("admission_waits", 0) >= 4:
+                    memory_kwargs["prior_waits"] = history[-1]["admission_waits"]
                 from .trusted_modules import ModuleCache, imported_modules
                 module_cache=ModuleCache(self.db,self.signing_key)
                 try:

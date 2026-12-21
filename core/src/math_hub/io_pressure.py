@@ -18,6 +18,14 @@ _paused_mb=8192
 
 
 _paused_floor = 0
+_large_retry_after = 0
+
+
+def defer_distant_retry():
+    # Independent of the 8 GiB cooldown. Avoid spending the entire retry
+    # count while the host cannot even enter the bounded reclaim range.
+    global _large_retry_after
+    _large_retry_after = time.monotonic() + 300
 
 def defer_heavy(seconds=30, *, memory_mb=8192, minimum_mb=0):
     global _heavy_after, _paused_mb, _paused_floor
@@ -28,12 +36,16 @@ def defer_heavy(seconds=30, *, memory_mb=8192, minimum_mb=0):
 
 def serial_tier_ceiling():
     """A short-lived selection hint, never permission to launch a job."""
-    if time.monotonic() >= _heavy_after:
+    now = time.monotonic()
+    if now >= max(_heavy_after, _large_retry_after):
         return None
-    from .memory_budget import windows_admission, windows_available_mb, serial_host_floor_mb
+    from .memory_budget import (windows_admission, windows_available_mb,
+                                serial_host_floor_mb, MAX_RETRY_GAP_MB)
     available = windows_available_mb()
-    if windows_admission(_paused_mb, available) and available >= _paused_floor:
-        return None
+    distant = (now < _large_retry_after and available is not None and
+               available < serial_host_floor_mb(12288) - MAX_RETRY_GAP_MB)
+    if now >= _heavy_after or (windows_admission(_paused_mb, available) and available >= _paused_floor):
+        return 8192 if distant else None
     for tier in (12288, 8192):
         if tier < _paused_mb and available is not None and available >= serial_host_floor_mb(tier):
             return tier
