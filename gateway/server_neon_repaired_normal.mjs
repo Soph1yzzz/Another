@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { catalogDigest, createCallTrace, createTransportTrace } from './call_trace.mjs';
+import { catalogDigest, createCallTrace, createTransportTrace, searchBudgetExceeded } from './call_trace.mjs';
 import { timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -221,7 +221,12 @@ class BackendPool {
       timing?.("pool_failed");
       lifecycle.backend_failed++;
       failedBackends.add(this.actor);
-      await this.retire(slot);
+      // Quarantine the slot synchronously. Capacity stays occupied until
+      // close settles. A timed-out read need not wait for child teardown.
+      timing?.("retire_started");
+      const retiring=this.retire(slot).then(()=>timing?.("retire_finished"));
+      if(!freshWrite && e?.code===-32001) void retiring.catch(()=>{});
+      else await retiring;
       throw e; // never replay an ambiguous call
     } finally {this.release(slot);}
   }
@@ -270,6 +275,7 @@ async function createRequestServer(actor,observation) {
       errors++;
       return {content:[{type:'text',text:callTrace.failure(trace,dispatched,e,terminalStdioFaults.has(e))}],isError:true};
     } finally {signal?.removeEventListener('abort',onAbort);}
+    if(searchBudgetExceeded(params.name,result))note?.('search_budget_exceeded');
     note?.(result.isError?'backend_tool_error':'backend_reply');
     callTrace.finish(trace,result.isError?'tool_error':'tool_result');
     if (params.name === 'get_hub_capabilities' && !result.isError) {

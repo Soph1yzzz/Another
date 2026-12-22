@@ -18,6 +18,14 @@ export function catalogDigest(tools) {
 
 // Volatile, authenticated operator diagnostics only. Never store args, results,
 // backend messages, stacks or caller identifiers. Not a transaction journal.
+export function searchBudgetExceeded(name, result) {
+  if(name!=='search_research_knowledge' || result?.isError!==true)return false;
+  const text=result.content?.[0]?.text;
+  if(typeof text!=='string' || text.length>2048)return false;
+  try {return JSON.parse(text)?.code==='SEARCH_BUDGET_EXCEEDED';}
+  catch {return false;}
+}
+
 export function createCallTrace() {
   const rows=[], epoch=randomUUID().slice(0,8);
   let seq=0;
@@ -70,14 +78,14 @@ const HTTP = new Set([
   'uncatalogued_tool','response_unusable',
 ]);
 const TOOL = new Set([
-  'queue_entered',
+  'queue_entered','pool_failed','retire_started','retire_finished','search_budget_exceeded',
   'slot_acquired','connect_started','connect_finished','catalog_received',
   'first_handshake','sdk_reply','idle_probe','probe_complete',
   'tool_admitted','backend_send_started','backend_reply','backend_tool_error',
   'backend_outcome_unknown','backend_not_dispatched','backend_queue_rejected','sdk_abort_signal','backend_sdk_rejected',
 ]);
 const RPC = new Map([
-  ['initialize','initialize'],['ping','ping'],['tools/list','tools_list'],
+  ['server/discover','server_discover'],['initialize','initialize'],['ping','ping'],['tools/list','tools_list'],
   ['resources/list','resources_list'],['resources/templates/list','resource_templates'],
   ['prompts/list','prompts_list'],['completion/complete','completion'],
   ['logging/setLevel','logging_level'],['roots/list','roots_list'],

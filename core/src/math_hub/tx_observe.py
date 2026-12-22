@@ -42,7 +42,7 @@ def _boundary(ref, operation, stage, **details):
 def search_stage(name, started, *, count=None):
     try:
         info=_activity.get()
-        if info is None or name not in ("lookup","index","coverage","metadata","plan",
+        if info is None or name not in ("lookup","index","coverage","metadata","exclusions","plan",
                                         "sql","retry_sql","titles","direct","accelerated"):
             return
         info["search_"+name+"_ms"]=round(1000*(time.perf_counter()-started),3)
@@ -85,6 +85,7 @@ def trace_dispatch(meta, name, path):
         except BaseException as exc:
             reason = getattr(exc, "reason_code", None)
             if type(reason) is str and reason in {
+                "SEARCH_BUDGET_EXCEEDED",
                 "WORKER_HANDLE_REJECTED", "WORKER_HANDLE_MISSING",
                 "WORKER_NOT_ENROLLED", "FAMILY_AUTH_REJECTED",
             }:

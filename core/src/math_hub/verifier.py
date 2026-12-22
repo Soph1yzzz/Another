@@ -235,6 +235,12 @@ def _observe_attempt(db, kind, ref, ready, started, tick, memory, result, retry)
                     row["cache_advice"]=stage["status"]
         cost = getattr(result, "_profile_cost", None)
         if isinstance(cost, dict):
+            # Physical reads and logical bytes differ with page-cache reuse.
+            before, after = cost.get("before"), cost.get("after")
+            if isinstance(before, dict) and isinstance(after, dict):
+                a, b = before.get("read_bytes"), after.get("read_bytes")
+                if type(a) is int and type(b) is int and 0 <= a <= b < 2**63:
+                    row["profile_disk_bytes"] = b - a
             row["profile"] = {k: cost[k] for k in (
                 "files","bytes","scan_ns","read_sum_ns","digest_other_sum_ns","cpu_ns","start_ms","end_ms","advice_mb")
                 if type(cost.get(k)) is int and 0 <= cost[k] < 2**63}

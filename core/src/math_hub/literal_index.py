@@ -155,24 +155,53 @@ def candidates(conn, sql, params, query, folder=None):
         # actual search. A stale snapshot cannot hide changed or new content.
         possible = []
         for aid, sha in conn.execute("SELECT artifact_id,content_hash " + source):
-            _check_time()
+            if _expired():
+                # Do not discard the posting list and restart a cold body
+                # scan just because the metadata pass ran out of time.
+                if indexed and cap > 256:
+                    search_stage("metadata", tick, count=len(possible))
+                    return _exclude_known_misses(sql, params, query, source, columns,
+                                                 coverage, hits)
+                return sql, params
             covered = coverage.get(aid)
             if covered is None or covered[0] in hits or covered[1] != sha:
                 possible.append(aid)
                 if len(possible) > max(512,cap-1):
                     search_stage("metadata",tick,count=len(possible))
+                    if indexed and cap > 256:
+                        return _exclude_known_misses(sql, params, query, source, columns,
+                                                     coverage, hits)
                     return sql, params
         search_stage("metadata",tick,count=len(possible))
         predicate = "artifact_id IN (" + ",".join("?" for _ in possible) + ")" if possible else "0"
         if len(possible) > 512:
             predicate = "artifact_id IN (SELECT value FROM json_each(?))"
             possible = [json.dumps(possible)]
-        body = ("(SELECT src.content FROM main.artifacts src "
-                "WHERE src.artifact_id=artifacts.artifact_id)" if indexed else "content")
-        field = (f"CASE WHEN {predicate} OR instr(lower(title),lower(?))>0 "
-                 f"THEN {body} ELSE '' END AS content")
-        fast = sql.replace("FROM artifacts", source, 1).replace(
-            columns, "title,"+field+",created_at,artifact_id", 1)
-        return fast, (*possible, query, *params)
+        return _filtered(sql, params, query, source, indexed, columns, predicate, possible)
     except (OSError, sqlite3.Error):
         return sql, params
+
+
+def _exclude_known_misses(sql, params, query, source, columns, coverage, hits):
+    # Recheck every row in the main query's own snapshot. Only exclude a
+    # verified (id, digest) pair that cannot match the body. New rows, stale
+    # digests and title hits always pass. The main SQL deadline still applies.
+    from .tx_observe import search_stage
+    tick = time.perf_counter()
+    excluded = [[aid, sha] for aid, (rid, sha) in coverage.items()
+                if rid not in hits and isinstance(aid, str) and isinstance(sha, str)]
+    encoded = json.dumps(excluded, ensure_ascii=False, separators=(",", ":"))
+    search_stage("exclusions", tick, count=len(excluded))
+    predicate = ("json_array(artifact_id,content_hash) NOT IN "
+                 "(SELECT value FROM json_each(?))")
+    return _filtered(sql, params, query, source, True, columns, predicate, [encoded])
+
+
+def _filtered(sql, params, query, source, indexed, columns, predicate, possible):
+    body = ("(SELECT src.content FROM main.artifacts src "
+            "WHERE src.artifact_id=artifacts.artifact_id)" if indexed else "content")
+    field = (f"CASE WHEN {predicate} OR instr(lower(title),lower(?))>0 "
+             f"THEN {body} ELSE '' END AS content")
+    fast = sql.replace("FROM artifacts", source, 1).replace(
+        columns, "title,"+field+",created_at,artifact_id", 1)
+    return fast, (*possible, query, *params)

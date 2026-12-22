@@ -4,7 +4,7 @@ from http.client import HTTPConnection
 from test_gateway_polish import BACKEND
 
 base=Path(__file__).resolve().parent
-def check(prime,third=0):
+def check(prime,third=0,fourth=0):
     with tempfile.TemporaryDirectory(dir=base) as folder:
         root=Path(folder)
         for name in ('server_gpt_repaired_keyed.mjs','call_trace.mjs'):
@@ -16,7 +16,7 @@ def check(prime,third=0):
             s.bind(('127.0.0.1',0))
             port=s.getsockname()[1]
         env=dict(os.environ,MATH_GATEWAY_PORT=str(port),MATH_GATEWAY_TOKEN_DIR=folder,
-                 MATH_GATEWAY_TRACE_DIR=folder,MATH_HUB_ROOT=folder,MATH_GATEWAY_PRIME=str(prime),MATH_GATEWAY_PRIME_THIRD=str(third))
+                 MATH_GATEWAY_TRACE_DIR=folder,MATH_HUB_ROOT=folder,MATH_GATEWAY_PRIME=str(prime),MATH_GATEWAY_PRIME_THIRD=str(third),MATH_GATEWAY_PRIME_FOURTH=str(fourth))
         proc=subprocess.Popen(['node','server_gpt_repaired_keyed.mjs'],env=env,cwd=root,
                                stdout=subprocess.DEVNULL)
         def call(method=None,params=None,auth=token):
@@ -38,7 +38,7 @@ def check(prime,third=0):
                     if m['warmup']['state'] in ('ready','off'):break
                 except ConnectionError:pass
                 time.sleep(.1)
-            assert m['calls']==0 and m['lifecycle']['backend_started']==2*prime+third,m
+            assert m['calls']==0 and m['lifecycle']['backend_started']==2*prime+third+fourth,m
             assert not (root/'writes').exists()
             call(auth='invalid')
             r=call('tools/call',dict(name='get_hub_capabilities',arguments={}))
@@ -52,7 +52,7 @@ def check(prime,third=0):
             data=''.join(f.read_text() for f in root.glob('*.jsonl'))
             assert token not in data and 'slot_acquired' in data and 'backend_outcome_unknown' in data
             if prime:
-                assert [r[0] for r in m['warmup']['phases']].count('connect_finished')==2+third
+                assert [r[0] for r in m['warmup']['phases']].count('connect_finished')==2+third+fourth
                 assert 'connect_started' not in data
             else:assert m['lifecycle']['backend_started']==1
             print('PASS',prime,m['warmup'],flush=True)
@@ -64,3 +64,4 @@ def check(prime,third=0):
 for prime in (0,1):check(prime)
 
 check(1,1)
+check(1,1,1)

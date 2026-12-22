@@ -289,6 +289,15 @@ def _bounded_knowledge_search(conn,search,graph,view,problem_id,scope,actor_id,t
     return response
 
 
+class SearchBudgetExceeded(ConflictError):
+    """Expose an exhausted read budget separately from invalid input."""
+    reason_code = "SEARCH_BUDGET_EXCEEDED"
+
+    def __init__(self):
+        super().__init__(self.reason_code + ": search timed out; no complete result. "
+                         "Retry later or narrow the query if appropriate.")
+
+
 def search_research_knowledge(svc, *, query, problem_id=None, limit=20, offset=0, view="legacy", cursor=None, scope=None, goal_ref=None, actor_id=None, titles_only=False):
     query=_text(query,"query",300)
     limit,offset=_limit(limit),_offset(offset)
@@ -368,7 +377,7 @@ def search_research_knowledge(svc, *, query, problem_id=None, limit=20, offset=0
                             " ORDER BY created_at DESC,id LIMIT ? OFFSET ?")
                     values = (*scope_args,query,query,limit+offset)*len(branches) + (limit,offset)
                 if time.monotonic() >= deadline:
-                    raise ConflictError("SEARCH_BUDGET_EXCEEDED: use titles_only or a narrower query")
+                    raise SearchBudgetExceeded()
                 try:
                     tick=time.perf_counter()
                     try:
@@ -377,7 +386,7 @@ def search_research_knowledge(svc, *, query, problem_id=None, limit=20, offset=0
                         search_stage("sql",tick)
                 except sqlite3.Error as exc:
                     if time.monotonic()>=deadline:
-                        raise ConflictError("SEARCH_BUDGET_EXCEEDED: use titles_only or a narrower query") from exc
+                        raise SearchBudgetExceeded() from exc
                     if fast==sql:
                         raise
                     try:
@@ -388,7 +397,7 @@ def search_research_knowledge(svc, *, query, problem_id=None, limit=20, offset=0
                             search_stage("retry_sql",tick)
                     except sqlite3.Error as fallback:
                         if time.monotonic()>=deadline:
-                            raise ConflictError("SEARCH_BUDGET_EXCEEDED: use titles_only or a narrower query") from fallback
+                            raise SearchBudgetExceeded() from fallback
                         raise
             finally:
                 conn.set_progress_handler(None,0)
