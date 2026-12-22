@@ -6,7 +6,7 @@ from __future__ import annotations
 import sqlite3
 from .db import utc_now, sha256_text, canonical_json
 from .models import ConflictError
-from . import v4_trials
+from . import v4_trials, snapshot_reads
 
 TABLES = {
     'v4_goal', 'v4_route', 'v4_input', 'v4_link', 'v4_note',
@@ -33,18 +33,18 @@ def statements(sql: str):
 
 
 def schema_fingerprint(conn) -> str:
-    rows = conn.execute(
+    rows = snapshot_reads.metadata(conn,
         """SELECT type,name,sql FROM sqlite_master
            WHERE name GLOB 'v4_*' OR name GLOB 'idx_v4_*'
            ORDER BY type,name"""
-    ).fetchall()
+    )
     return sha256_text(canonical_json([list(x) for x in rows]))
 
 
 def migration_state(conn) -> dict:
     """Return validated v4 state or raise ConflictError on partial/corrupted state."""
     names = {
-        r[0] for r in conn.execute(
+        r[0] for r in snapshot_reads.metadata(conn,
             "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'v4_*'"
         )
     }
@@ -59,15 +59,15 @@ def migration_state(conn) -> dict:
     if names != TABLES:
         raise ConflictError('Partial or unexpected D2 schema')
     triggers = {
-        r[0] for r in conn.execute(
+        r[0] for r in snapshot_reads.metadata(conn,
             "SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'v4_sync_*'"
         )
     }
     if not TRIGGERS <= triggers:
         raise ConflictError('D2 lease synchronization missing')
-    row = conn.execute(
-        "SELECT schema_rev,mode,generation,cursor,source_digest FROM v4_meta WHERE component='core'"
-    ).fetchone()
+    row = snapshot_reads.row(conn,
+        "SELECT schema_rev,mode,generation,cursor,source_digest FROM v4_meta WHERE component='core'", ()
+    )
     if (
         not row
         or row[0] != 1
@@ -80,7 +80,7 @@ def migration_state(conn) -> dict:
     ):
         raise ConflictError('Invalid D2 migration metadata or schema')
     high = int(row[3])
-    max_ev = conn.execute('SELECT COALESCE(max(event_id),0) FROM events').fetchone()[0]
+    max_ev = snapshot_reads.row(conn, 'SELECT COALESCE(max(event_id),0) FROM events', ())[0]
     if high > max_ev:
         raise ConflictError('Event history lost')
     return {

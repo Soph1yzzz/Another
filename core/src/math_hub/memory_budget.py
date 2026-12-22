@@ -233,3 +233,15 @@ def bounded_reclaim_mb(memory_mb, available_mb):
     if gap <= 0 or gap > WARM_FLOOR_MB - CACHE_HEADROOM_MB:
         return None
     return gap + CACHE_HEADROOM_MB
+
+
+# After repeated measured failures only. Full discard on the serial pass
+# avoids deliberately retaining the extra cold file cache. Admission still
+# requires a separate Windows reserve and an independent guest check.
+STREAM_FLOOR_MB = 12288 + 2048 + 1024
+
+
+def stream_retry(memory_mb, available, waits, parallel):
+    return (memory_mb == 12288 and parallel == 1 and waits >= 8
+            and type(available) is int
+            and STREAM_FLOOR_MB <= available < serial_host_floor_mb(memory_mb))

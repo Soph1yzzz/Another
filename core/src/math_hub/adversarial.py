@@ -68,7 +68,8 @@ def insert_target(conn,pid,c,actor,at):
     c=validate_target(c)
     conn.execute("INSERT INTO audit_targets VALUES (?,?,?,?,?)",(pid,target_hash(c),canonical_json(c),actor,at))
 def source(conn,pid):
-    r=conn.execute("SELECT * FROM audit_targets WHERE problem_id=?",(pid,)).fetchone()
+    from .snapshot_reads import row
+    r=row(conn, "SELECT * FROM audit_targets WHERE problem_id=?", (pid,))
     if not r:return None
     data=json.loads(r["source_json"])
     if target_hash(data)!=r["target_hash"]:raise ConflictError("Audit source hash mismatch")

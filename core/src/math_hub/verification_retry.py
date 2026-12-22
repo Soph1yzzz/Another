@@ -35,6 +35,10 @@ class _RetryDecision:
             history[-1]["next_memory_mb"]=next_memory
             delay = (admission_delay(entry["admission_waits"], delay_seconds)
                      if admission_retry else 5 if transient else 0)
+            # Probe a newly eligible serial retry promptly, without consuming
+            # execution attempts or keeping a writer occupied during backoff.
+            if admission_retry and memory_mb == 12288 and entry["admission_waits"] == 8:
+                delay = min(delay, delay_seconds)
             return _RetryPlan(
                 next_index, next_memory, delay,
                 "RESOURCE_ADMISSION" if admission_retry else

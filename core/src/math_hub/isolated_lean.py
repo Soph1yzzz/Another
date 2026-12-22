@@ -203,7 +203,21 @@ def cache_has_capacity(root, key, incoming_bytes):
     except OSError:
         return False
 
-def verify_profile(home=None,*,discard_cache=False,cost=None,advice_mb=None):
+def _hash_io_priority():
+    # Only disposable reader threads run at idle I/O priority. The verifier
+    # main thread and the subsequent Lean process retain normal scheduling.
+    if sys.platform != "linux":
+        return
+    try:
+        import subprocess
+        subprocess.run(["/usr/bin/ionice", "-c", "3", "-p", str(threading.get_native_id())],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=2, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def verify_profile(home=None,*,discard_cache=False,cost=None,advice_mb=None,quiet=False):
     manifest=Path(__file__).with_name("trusted_environment.json")
     raw=manifest.read_bytes()
     if hashlib.sha256(raw).hexdigest()!=PROFILE_SHA256:
@@ -269,7 +283,7 @@ def verify_profile(home=None,*,discard_cache=False,cost=None,advice_mb=None):
             return [hash_file(item) for item in group]
 
         from itertools import chain
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=1 if quiet else 2, initializer=_hash_io_priority) as pool:
             for first in range(0,len(files),256):
                 chunks = pool.map(hash_batch, batches(files[first:first+256]))
                 for rel,value,stats in chain.from_iterable(chunks):
@@ -719,8 +733,21 @@ def main() -> None:
     profile_started=time.monotonic()
     snapshot=active_snapshot_state()
     discard_cache=req.get("discard_profile_cache") is True and parallel==1
+    stream = req.get("stream_retry") is True
+    if stream and (memory_mb != 12288 or parallel != 1 or snapshot or
+                   not discard_cache or req.get("advice_mb") is not None):
+        raise RuntimeError("Invalid serial retry configuration")
     toolchain,libraries=snapshot[1] if snapshot else verify_profile(
-        discard_cache=discard_cache,cost=cost,advice_mb=req.get("advice_mb"))
+        discard_cache=discard_cache,cost=cost,advice_mb=req.get("advice_mb"),
+        quiet=stream or req.get("quiet_hash") is True)
+    if stream:
+        # A kernel can decline page advice. Check again before launching Lean.
+        free = linux_available_mb()
+        if not linux_admission(memory_mb, free):
+            print(json.dumps({"exit_code":127,"stdout":"","stderr":"Guest RAM after full hash",
+                "toolchain_version":"unavailable","unavailable":True,"resource_kind":"ADMISSION_WAIT",
+                "diagnostics":[{"stage":"admission","memory_mb":memory_mb,"guest_available_mb":free}]}))
+            return
     profile_seconds=round(time.monotonic()-profile_started,6)
     if cost is not None:
         if discard_cache and not snapshot and req.get("advice_mb"):
@@ -738,6 +765,7 @@ def main() -> None:
         base_libraries=libraries
         records=[]
         diagnostics = [{"stage":"trusted_environment","mode":"dm_verity_snapshot" if snapshot else "full_hash",
+                        "stream_retry":stream, "quiet_hash":stream or req.get("quiet_hash") is True,
                         "profile_wall_seconds":profile_seconds,
                         "discard_profile_cache":discard_cache and not bool(snapshot)}]
         deadline=time.monotonic()+timeout*5+90

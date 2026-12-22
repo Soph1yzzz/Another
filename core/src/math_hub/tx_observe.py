@@ -9,6 +9,8 @@ from . import observe
 _ref = ContextVar("gateway_call_ref", default=None)
 
 
+_tool = ContextVar("public_tool", default="other")
+_tracked = ContextVar("production_dispatch", default=False)
 _activity = ContextVar("dispatch_activity",default=None)
 
 
@@ -17,6 +19,8 @@ def bind_worker(actor):
     item=_activity.get()
     if item is not None and isinstance(actor,str) and re.fullmatch(r"(?:neon|gpt)-[a-f0-9]{32}",actor):
         item["researcher"]=hashlib.sha256(actor.encode()).hexdigest()[:16]
+        if _tracked.get():
+            _boundary(_ref.get(), _tool.get(), "identity_bound", researcher=item["researcher"])
 
 
 def _boundary(ref, operation, stage, **details):
@@ -70,6 +74,8 @@ def trace_dispatch(meta, name, path):
         name="other"
     info={"transaction":"UNKNOWN"}
     scope=_activity.set(info)
+    tracked=_tracked.set(track)
+    operation=_tool.set(name)
     start=time.perf_counter()
     try:
         if track:
@@ -77,6 +83,12 @@ def trace_dispatch(meta, name, path):
         try:
             yield
         except BaseException as exc:
+            reason = getattr(exc, "reason_code", None)
+            if type(reason) is str and reason in {
+                "WORKER_HANDLE_REJECTED", "WORKER_HANDLE_MISSING",
+                "WORKER_NOT_ENROLLED", "FAMILY_AUTH_REJECTED",
+            }:
+                info["reason"] = reason
             info["elapsed_ms"]=round((time.perf_counter()-start)*1000,2)
             if info["transaction"] == "IN_PROGRESS":
                 info["transaction"]="UNKNOWN"
@@ -97,6 +109,8 @@ def trace_dispatch(meta, name, path):
             if track:
                 _boundary(ref, name, "dispatch_returned",elapsed_ms=round((time.perf_counter()-start)*1000,2),**info)
     finally:
+        _tool.reset(operation)
+        _tracked.reset(tracked)
         _activity.reset(scope)
         _ref.reset(token)
 
@@ -120,6 +134,7 @@ def _origin():
 
 class Timed(sqlite3.Connection):
     def _begin(self):
+        self._trace = _tracked.get()
         self._started=time.perf_counter()
         self._at=time.time_ns()//1000000
         self._site,self._op=_origin()
@@ -132,17 +147,25 @@ class Timed(sqlite3.Connection):
     def _mark(self,kind,start,line,err=None):
         stop=time.perf_counter()
         info=_activity.get()
-        if info is not None and (self._site == self._op or
-                (self._site,self._op)==("_queue_verification","request_verification")) and self._op in (
-                "request_verification","request_lean_precheck","record_strategy_outcome",
-                "commit_result","propose_claim","reserve_work","next_research_problem","archive_research","update_claim",
-                "begin_artifact_upload","append_artifact_chunk","seal_artifact_upload"):
-            if kind=="BEGIN_WRITE":
-                info["transaction"]="NOT_STARTED" if err else "IN_PROGRESS"
-            elif kind=="COMMIT" and self._lock is not None:
-                info["transaction"]="UNKNOWN" if err else "TX_COMMITTED"
-            elif kind=="ROLLBACK" and self._lock is not None and not err:
-                info["transaction"]="ROLLED_BACK"
+        if info is not None and kind in {"BEGIN_WRITE", "COMMIT", "ROLLBACK"}:
+            from .mcp_catalog import WRITES
+            # Only the business transaction can describe this attempt.
+            # In particular, authentication may commit its own connection.
+            primary = self._site == self._op or (
+                self._site, self._op
+            ) == ("_queue_verification", "request_verification")
+            if primary and self._op in WRITES:
+                if kind == "BEGIN_WRITE":
+                    info["transaction"] = "NOT_STARTED" if err else "IN_PROGRESS"
+                    info["begin_wait_ms"] = round((stop-start)*1000, 2)
+                elif self._lock is not None:
+                    info["transaction"] = ("UNKNOWN" if err else
+                        "TX_COMMITTED" if kind == "COMMIT" else "ROLLED_BACK")
+                    info["write_hold_ms"] = round((stop-self._lock)*1000, 2)
+                if self._trace and (kind == "COMMIT" or err):
+                    # Survives a lost reply when the sink has flushed. This
+                    # is telemetry only, never a substitute for a receipt.
+                    _boundary(_ref.get(), self._op, "write_boundary", **info)
         if kind=='BEGIN_WRITE' and err is None:self._lock=stop
         # execute() duration excludes later fetches. Keep separate from total.
         try:
@@ -177,8 +200,13 @@ class Timed(sqlite3.Connection):
         return res
     def commit(self):
         t=time.perf_counter()
-        try:return super().commit()
-        finally:self._mark('COMMIT',t,0,'pending' if self.in_transaction else None)
+        try:
+            result = super().commit()
+        except BaseException as exc:
+            self._mark("COMMIT", t, 0, type(exc).__name__)
+            raise
+        self._mark("COMMIT", t, 0, "pending" if self.in_transaction else None)
+        return result
     def rollback(self):
         t=time.perf_counter()
         try:return super().rollback()

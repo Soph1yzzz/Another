@@ -214,6 +214,8 @@ def _observe_attempt(db, kind, ref, ready, started, tick, memory, result, retry)
                    peak_kib=max((x.get("peak_tree_rss_kib",0) for x in stages),default=0),
                    exit_code=result.exit_code, timed_out=result.timed_out)
         # Explicit allowlist: no source, raw error or identity in diagnostics.
+        row["stream_retry"] = any(x.get("stream_retry") is True for x in stages)
+        row["quiet_hash"] = any(x.get("quiet_hash") is True for x in stages)
         for event in ("hit", "capacity", "recovered", "write_unavailable"):
             count = sum(x.get("stage") == "trusted_module_cache_" + event for x in stages)
             if count:
@@ -402,6 +404,13 @@ def _settle_headroom(available, memory_mb, parallel):
     return available
 
 
+def _quiet_hash(backend, parallel):
+    if backend != "wsl" or parallel != 1:
+        return False
+    from .io_pressure import recent_io_pressure
+    return recent_io_pressure()
+
+
 def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: int = 120, formal_statement: str = "", *, modules=(), cache_namespace=None, memory_mb=4096, exclusive=False, prior_waits=0) -> LeanRunResult:
     """Compile candidate and independently check type/axioms in mandatory sandbox."""
     try:
@@ -420,6 +429,7 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
     helper = Path(__file__).with_name("isolated_lean.py").resolve()
     observe = os.environ.get("ANOTHER_OBSERVE", "1") != "0"
     advice=[]
+    streaming=False
     discard=False
     if backend == "wsl":
         path = str(helper).replace("\\", "/")
@@ -432,6 +442,15 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
         discard=os.environ.get("MATH_HUB_WSL_CACHE_ADVICE")=="1" and cache_pressure(memory_mb,available,parallel)
         guarded = parallel == 1 and memory_mb >= 8192
         required = serial_host_floor_mb(memory_mb) if guarded else 0
+        from .memory_budget import STREAM_FLOOR_MB, stream_retry
+        if (os.environ.get("MATH_HUB_WSL_CACHE_ADVICE") == "1"
+                and stream_retry(memory_mb, available, prior_waits, parallel)):
+            # Do not count predicted eviction as RAM. Reject a falling sample.
+            available = windows_available_mb()
+            if stream_retry(memory_mb, available, prior_waits, parallel):
+                streaming = True
+                required = STREAM_FLOOR_MB
+                discard = True
         if guarded and (available is None or available < required):
             # Defer distant probes without touching the next job's pages.
             target = bounded_reclaim_mb(memory_mb, available)
@@ -444,13 +463,20 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
                 if advice:
                     available = windows_available_mb()
             discard = False
-        elif discard:
+        elif discard and not streaming:
             advice.append(_wsl_cache_advice(cmd,available))
             available=windows_available_mb()
         if not windows_admission(memory_mb,available) or available < required or (parallel==2 and (available is None or available<2048+2*(memory_mb+512))):
             if memory_mb>=8192 and parallel==1:
                 from .io_pressure import defer_heavy
-                defer_heavy(memory_mb=memory_mb, minimum_mb=required)
+                # On sustained shortfalls, keep smaller ready jobs eligible
+                # instead of letting other large retries spend their probes.
+                # The ceiling is lifted on recovery, before the timer expires.
+                if memory_mb == 12288 and prior_waits >= 8:
+                    gate = STREAM_FLOOR_MB if os.environ.get("MATH_HUB_WSL_CACHE_ADVICE") == "1" else required
+                    defer_heavy(seconds=120, memory_mb=memory_mb, minimum_mb=gate)
+                else:
+                    defer_heavy(memory_mb=memory_mb, minimum_mb=required)
                 if memory_mb == 12288 and prior_waits >= 8:
                     from .io_pressure import defer_distant_retry
                     defer_distant_retry()
@@ -473,7 +499,9 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
         extent = max(extent or 0,steady or 0) or None
         discard = extent is not None
     try:
-        proc = subprocess.run(cmd, input=json.dumps({"source": lean_source, "expected": expected, "checker": checker, "timeout": timeout_sec,"modules":list(modules),"cache_namespace":cache_namespace,"memory_mb":memory_mb,"max_parallel":parallel,"discard_profile_cache":discard,"observe_cost":observe,**({"advice_mb":extent} if extent else {})}), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_sec * 5 + 180)
+        proc = subprocess.run(cmd, input=json.dumps({"source": lean_source, "expected": expected, "checker": checker, "timeout": timeout_sec,"modules":list(modules),"cache_namespace":cache_namespace,"memory_mb":memory_mb,"max_parallel":parallel,"discard_profile_cache":discard,"observe_cost":observe,
+            "stream_retry":streaming,
+            "quiet_hash":_quiet_hash(backend, parallel),**({"advice_mb":extent} if extent else {})}), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_sec * 5 + 180)
         if proc.returncode:
             return LeanRunResult(127, "", proc.stderr or "Sandbox failure", "unavailable", unavailable=True, diagnostics=advice+[{"stage":"sandbox", "exit_code":proc.returncode}])
         record = json.loads(proc.stdout)

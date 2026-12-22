@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 import sqlite3
+import sys
 import time
 
 from .models import ConflictError
@@ -58,12 +59,25 @@ next_rows = ContextVar("next_rows", default=None)
 
 @contextmanager
 def read_scope(conn):
-    token = next_rows.set((conn, {}, {}) if conn.in_transaction and
+    token = next_rows.set((conn, {}, {}, [0]) if conn.in_transaction and
                            conn.execute("PRAGMA query_only").fetchone()[0] else None)
     try:
         yield
     finally:
         next_rows.reset(token)
+
+
+def _remember(scope, rows, key, result):
+    # Bound both dictionary growth and retained payload (including large
+    # Unicode strings). Misses are scoped to this query-only snapshot too.
+    if len(rows) >= 16384:
+        return
+    size = sum(map(sys.getsizeof, key[1])) + 256
+    if result is not None:
+        size += sum(map(sys.getsizeof, result))
+    if size <= 65536 and scope[3][0] + size <= 24 * 1024 ** 2:
+        scope[3][0] += size
+        rows[key] = result
 
 
 def row(conn, sql, args):
@@ -78,10 +92,7 @@ def row(conn, sql, args):
     key = (sql, args)
     if key not in rows:
         row = conn.execute(sql, args).fetchone()
-        if row is not None and len(rows) < (2048 if narrow else 512) and sum(
-            len(v) for v in row if isinstance(v, (str, bytes))
-        ) <= (2048 if narrow else 16384):
-            rows[key] = row
+        _remember(scope, rows, key, row)
         return row
     return rows[key]
 
@@ -90,3 +101,21 @@ def tune_page_cache(conn):
     """Increase only the default connection-local SQLite cache."""
     if conn.execute("PRAGMA cache_size").fetchone()[0] == -2000:
         conn.execute("PRAGMA cache_size=-16384")
+
+
+def metadata(conn, sql):
+    """Raw schema rows only. Recheck all schema predicates on each use."""
+    check_budget()
+    scope = next_rows.get()
+    if scope is None or scope[0] is not conn:
+        return conn.execute(sql).fetchall()
+    key = (sql, None)
+    rows = scope[1]
+    if key not in rows:
+        result = tuple(conn.execute(sql))
+        size = sum(128 + sum(map(sys.getsizeof, entry)) for entry in result)
+        if len(result) <= 512 and size <= 262144 and scope[3][0] + size <= 24 * 1024 ** 2:
+            scope[3][0] += size
+            rows[key] = result
+        return result
+    return rows[key]

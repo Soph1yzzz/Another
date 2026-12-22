@@ -382,6 +382,9 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_events_problem ON events(problem_id, event_id);
 CREATE INDEX IF NOT EXISTS idx_claims_problem ON claims(problem_id);
+-- Read the reverse dependency graph without visiting proof text pages.
+CREATE INDEX IF NOT EXISTS idx_nonempty_dependencies
+    ON claims(claim_id,dependencies_json) WHERE dependencies_json != '[]';
 CREATE INDEX IF NOT EXISTS idx_state_claim_order ON claims(problem_id,updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_literal_revision_order ON claim_revisions(created_at DESC,revision_id);
 CREATE INDEX IF NOT EXISTS idx_literal_literature_order ON literature(retrieved_at DESC,lit_id);
