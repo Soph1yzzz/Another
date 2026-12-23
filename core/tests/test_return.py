@@ -412,3 +412,25 @@ def test_team_wait_author_delegation(hub, monkeypatch, delegate):
     assert result["action"] == "FORMALIZE_OR_RETRY" and result["archive_id"] == aid
     with hub.db.read_tx() as db:
         assert not db.execute("SELECT 1 FROM formalization_return").fetchone()
+
+
+@pytest.mark.parametrize("migrated", [False, True])
+def test_return_when_lease_fails_revalidation(hub, monkeypatch, migrated):
+    if migrated:
+        v4_migration.migrate(hub.db)
+    _, aid, topic = focus_fixture(hub, monkeypatch, IDS[:3])
+    assert r.next_research_problem(hub, **as_(0))["archive_id"] == aid
+    _, other, _ = archive(hub, 93)
+    enable(hub, monkeypatch)
+    original = scheduling._retrievable
+    monkeypatch.setattr(scheduling, "_retrievable",
+                        lambda svc, db, task, cache: task["archive_id"] != aid
+                        and original(svc, db, task, cache))
+    result = r.next_research_problem(hub, **as_(0))
+    assert result["action"] == "RESEARCH" and result["problem_id"] == topic
+    with hub.db.read_tx() as db:
+        assert not scheduling.current_assignment(db, IDS[0])
+        assert not db.execute("SELECT 1 FROM formalization_return").fetchone()
+        assert db.execute("SELECT problem_id FROM research_dispatch WHERE actor_id=?",
+                          (IDS[0],)).fetchone()[0] == topic
+    assert r.next_research_problem(hub, **as_(0))["archive_id"] == other

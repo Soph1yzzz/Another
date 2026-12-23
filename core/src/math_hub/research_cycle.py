@@ -402,12 +402,24 @@ def _next_research_problem(svc,conn,actor_id,session_id,now,*,prepared_lane=None
     # Prefer proof work only on a currently selected, actionable team topic.
     # Mandatory inbox/votes/closure/own submission obligations ran above.
     peers=research_priority.proof_peers(conn,actor_id,now)
-    resume=scheduling.resume_topic(svc,conn,actor_id,now) if team.enabled() else None
-    if resume:
+    def continuation():
+        resume=scheduling.resume_topic(svc,conn,actor_id,now)
+        if not resume:
+            return None
         conn.execute("""INSERT INTO research_dispatch VALUES (?,?,?)
             ON CONFLICT(actor_id) DO UPDATE SET problem_id=excluded.problem_id,expires_at=excluded.expires_at""",
             (actor_id,resume["problem_id"],(now+timedelta(hours=2)).isoformat()))
         return research_priority.decorate(resume,actor_id,peers,conn,now)
+    # A live authoring lease may be released by finalization revalidation
+    # later in this same Next. Never replace it before retrying the return.
+    pending_return=team.enabled() and conn.execute(
+        "SELECT 1 FROM formalization_return WHERE actor_id=?", (actor_id,)).fetchone() is not None
+    if pending_return:
+        resume=continuation()
+        if resume:
+            return resume
+        pending_return=conn.execute(
+            "SELECT 1 FROM formalization_return WHERE actor_id=?", (actor_id,)).fetchone() is not None
     preferred_task=None
     # Check preflight once before either optional dispatch path. If it is
     # due, only a revalidated existing lease may delay it.
@@ -426,10 +438,13 @@ def _next_research_problem(svc,conn,actor_id,session_id,now,*,prepared_lane=None
     if review is not None:
         if team.enabled() and prepared_archives:
             urgent = scheduling.finalization_assignment(
-                svc,conn,actor_id,now,prepared_archives=prepared_archives,handoff_only=True)
+                svc,conn,actor_id,now,prepared_archives=prepared_archives,handoff_only=True,
+                existing_only=pending_return)
             if urgent:
                 conn.execute("DELETE FROM research_dispatch WHERE actor_id=?", (actor_id,))
                 return urgent
+            if pending_return:
+                return continuation() or review
         return review
     team_task=preferred_task or team.dispatch(svc,conn,actor_id,now)
     if team_task and team_task["action"] in ("TEAM_PROPOSE","TEAM_VOTE"): return team_task
@@ -438,11 +453,15 @@ def _next_research_problem(svc,conn,actor_id,session_id,now,*,prepared_lane=None
     preflight_first=priority and team_task and team_task["action"]=="PREFLIGHT"
     if team.enabled():
         final_task=scheduling.finalization_assignment(svc,conn,actor_id,now,proof_peers=peers if preferred_task else (),prepared_archives=prepared_archives,
-            existing_only=preflight_first,
+            existing_only=preflight_first or pending_return,
             return_topic=team_task["problem_id"] if team_task and team_task["action"] in ("RESEARCH","PREFLIGHT") else None)
         if final_task:
             conn.execute('DELETE FROM research_dispatch WHERE actor_id=?',(actor_id,))
             return final_task
+        if pending_return:
+            resume=continuation()
+            if resume:
+                return resume
     if team_task is not None:
         if team_task["action"] in ("RESEARCH","PREFLIGHT"):
             pid=team_task["problem_id"]
