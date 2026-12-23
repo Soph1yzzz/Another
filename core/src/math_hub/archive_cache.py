@@ -173,7 +173,8 @@ def _valid_summary(value,archive_id):
         return strings(value.get('excluded_auditors')) and isinstance(review,dict) and all(
             string(review.get(k)) for k in ('author_actor_id','reviewer_actor_id'))
     if status not in ('FORMALIZATION_QUEUE','FORMALLY_CERTIFIED'): return False
-    attempts=value.get('attempts')
+    if not strings(value.get("source_authors")): return False
+    attempts=value.get("attempts")
     if not isinstance(attempts,list): return False
     for a in attempts:
         if not isinstance(a,dict) or not string(a.get('attempt_id')): return False
@@ -232,7 +233,7 @@ def advisory_status(svc,conn,archive_id,*,trusted_cache=None,key=None,prefetched
     value=f._archive_status(svc,conn,archive_id,advisory=True,scheduler=True,trusted_cache=trusted_cache)
     if value['status']=='BLOCKED_OR_STALE': return value
     # Cache only scheduler-required fields, never proof bodies/reviews/evidence.
-    compact={k:value[k] for k in ('archive_id','problem_id','target_hash','review_hash','status','excluded_auditors') if k in value}
+    compact={k:value[k] for k in ('archive_id','problem_id','target_hash','review_hash','status','excluded_auditors','source_authors') if k in value}
     if 'lane_review' in value:
         compact['lane_review']={k:value['lane_review'][k] for k in ('author_actor_id','reviewer_actor_id')}
     if 'attempts' in value:

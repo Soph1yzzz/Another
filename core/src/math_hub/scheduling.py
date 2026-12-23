@@ -2,13 +2,18 @@
 from datetime import datetime, timezone, timedelta
 import json
 from .db import canonical_json
-from . import semantic_quorum
+from . import semantic_quorum, finalization_coverage as coverage
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS finalization_dispatch (
  archive_id TEXT PRIMARY KEY REFERENCES research_archives(archive_id),
  actor_id TEXT NOT NULL UNIQUE REFERENCES actors(actor_id),
  task_key TEXT NOT NULL, assigned_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS formalization_return (
+ actor_id TEXT PRIMARY KEY REFERENCES actors(actor_id),
+ problem_id TEXT NOT NULL REFERENCES problems(problem_id),
+ archive_id TEXT NOT NULL REFERENCES research_archives(archive_id),
+ assigned_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS finalization_deferrals (
  archive_id TEXT NOT NULL REFERENCES research_archives(archive_id),
  actor_id TEXT NOT NULL REFERENCES actors(actor_id), task_key TEXT NOT NULL,
@@ -47,7 +52,7 @@ def _repair_task(attempts):
             if d["state"]!="PENDING":
                 return {"action":"REPAIR_SOURCE_DEPENDENCY","attempt_id":v["attempt_id"],"dependency":d}
 
-def _tasks(svc, conn, roster, trusted_cache=None, prepared_archives=None):
+def _tasks(svc, conn, roster, trusted_cache=None, prepared_archives=None, held=None, deferred=None):
     from . import finalization as f
     from .archive_cache import advisory_scan
     source = (advisory_scan(svc,conn,trusted_cache=trusted_cache)
@@ -67,12 +72,23 @@ def _tasks(svc, conn, roster, trusted_cache=None, prepared_archives=None):
                     (v["status"]=="FORMALLY_CERTIFIED" and not v.get("missing_families") and not v.get("requires_alignment")) for v in attempts)):
                 continue
             if align:
-                for v in align:
+                # Rank a new handoff only after an eligible live exact lease.
+                lease = (held or {}).get(a["archive_id"])
+                def rank_attempt(v):
+                    exact = (lease and semantic_quorum.eligible(lease["actor_id"],v)
+                             and lease["task_key"] == _key({**base, "action":"SEMANTIC_ALIGNMENT",
+                                 "attempt_id":v["attempt_id"],"binding_hash":v["binding_hash"]}))
+                    return (not exact,len(v["missing_families"]))
+                for v in sorted(align, key=rank_attempt):
                     eligible={who for who in roster if semantic_quorum.eligible(who,v)}
+                    task={**base,"action":"SEMANTIC_ALIGNMENT","attempt_id":v["attempt_id"],
+                          "missing_families":v["missing_families"],"binding_hash":v["binding_hash"],
+                          "supplemental":legacy,"_excluded":sorted(v["excluded_reviewers"]),
+                          "alignment_count":v.get("alignment_count",0)}
+                    if not lease or lease["task_key"]!=_key(task):
+                        eligible.difference_update((deferred or {}).get((a["archive_id"],_key(task)),()))
                     if eligible:
-                        yield {**base,"action":"SEMANTIC_ALIGNMENT","attempt_id":v["attempt_id"],
-                               "missing_families":v["missing_families"],"binding_hash":v["binding_hash"],
-                               "supplemental":legacy,"_excluded":sorted(v["excluded_reviewers"]),"alignment_count":v.get("alignment_count",0)},eligible
+                        yield task,eligible
                         break
                 continue
             if any(v["status"]=="WAITING_SOURCE_DEPENDENCY_CERTIFICATION" for v in attempts):
@@ -154,10 +170,23 @@ def recent_resource_blocks(conn,at):
     return {(r[0],r[1]) for r in rows if len({family_of(a) for a in r[2].split(",") if family_of(a)})>=2}
 
 
-def finalization_assignment(svc,conn,actor,at,*,proof_peers=(),prepared_archives=None):
+def _legacy_block(conn,lease):
+    # Use the same immutable outcome check in the return and cleanup paths.
+    return conn.execute("""SELECT 1 FROM strategy_outcomes s
+        JOIN artifacts a ON a.artifact_id=s.artifact_id
+        JOIN research_archives r ON r.problem_id=s.problem_id
+        WHERE r.archive_id=? AND s.actor_id=? AND s.created_at>=? AND a.created_at>=?
+        AND s.artifact_hash=a.content_hash
+        AND s.outcome IN ('FAILED','INCONCLUSIVE','PARTIAL') LIMIT 1""",
+        (lease["archive_id"],lease["actor_id"],lease["assigned_at"],lease["assigned_at"])).fetchone()
+
+
+def finalization_assignment(svc,conn,actor,at,*,proof_peers=(),prepared_archives=None,handoff_only=False,return_topic=None,existing_only=False):
     from . import team, v4_trials
     if not team.enabled() or not team.worker(actor): return None
-    roster=set(team.active(conn,at))
+    enrolled, recently_seen = coverage.pools(conn,at)
+    # Activity without an active team presence cannot cover a reviewer slot.
+    roster = set(team.active(conn,at)) & recently_seen
     if actor not in roster: return None
     # Complete the furthest advanced actionable pipeline stages first;
     # FIFO within each stage. The actual Lean backlog takes precedence over
@@ -178,12 +207,29 @@ def finalization_assignment(svc,conn,actor,at,*,proof_peers=(),prepared_archives
         prepared_archives=list(advisory_scan(svc,conn,trusted_cache=trusted_cache))
     required={aid for a in prepared_archives for v in a.get("attempts",())
               if a["status"]=="FORMALIZATION_QUEUE" for aid in v.get("requires_alignment",())}
-    tasks=list(_tasks(svc,conn,roster,trusted_cache,prepared_archives=prepared_archives))
+    held={r["archive_id"]:r for r in conn.execute(
+        "SELECT * FROM finalization_dispatch WHERE expires_at>?",(at.isoformat(),))
+        if r["actor_id"] in roster}
+    # Apply exact deferrals before choosing one attempt per archive.
+    # Include leases expiring on this very call, even if we select a
+    # different attempt before reconciling the dispatch table.
+    deferrals={}
+    for row in conn.execute("""SELECT archive_id,task_key,actor_id FROM finalization_deferrals WHERE until_at>?
+        UNION ALL SELECT archive_id,task_key,actor_id FROM finalization_dispatch WHERE expires_at<=?""",
+        (at.isoformat(),at.isoformat())):
+        deferrals.setdefault((row["archive_id"],row["task_key"]),set()).add(row["actor_id"])
+    tasks=list(_tasks(svc,conn,roster,trusted_cache,prepared_archives=prepared_archives,
+                      held=held,deferred=deferrals))
     for task,_ in tasks:
         if task["action"]=="SEMANTIC_ALIGNMENT":
             task["handoff"]=len(task["missing_families"])==1 and (
                 not task["supplemental"] or task["archive_id"] in required)
     tasks.sort(key=rank)
+    candidates = [t for t,e in tasks if t.get("handoff") and actor in e]
+    coverage.trace(svc, "candidates", actor, candidates[0] if candidates else None,
+                   urgent=len(candidates), active=len(roster), recent=len(recently_seen), enrolled=len(enrolled))
+    if handoff_only and not candidates:
+        return None
     retrieval_cache={}
     def retrievable(task):
         key=task["archive_id"]
@@ -196,22 +242,34 @@ def finalization_assignment(svc,conn,actor,at,*,proof_peers=(),prepared_archives
     # loss of eligibility or expiry releases it; queued/running verifier jobs need no worker.
     for lease in list(conn.execute("SELECT * FROM finalization_dispatch")):
         item=available.get(lease["archive_id"])
-        if not item or lease["actor_id"] not in item[1] or lease["task_key"]!=_key(item[0]) or not retrievable(item[0]):
-            conn.execute("DELETE FROM finalization_dispatch WHERE archive_id=?",(lease["archive_id"],))
-            continue
-        blocked=not migrated and item[0]["action"]=="FORMALIZE_OR_RETRY" and conn.execute("""SELECT 1 FROM strategy_outcomes s
-          JOIN artifacts a ON a.artifact_id=s.artifact_id WHERE s.problem_id=? AND s.actor_id=?
-          AND s.created_at>=? AND a.created_at>=? AND s.artifact_hash=a.content_hash
-          AND s.outcome IN ('FAILED','INCONCLUSIVE','PARTIAL') LIMIT 1""",
-          (item[0]["problem_id"],lease["actor_id"],lease["assigned_at"],lease["assigned_at"])).fetchone()
-        if blocked or lease["expires_at"]<=at.isoformat():
+        if lease["expires_at"]<=at.isoformat():
             conn.execute("DELETE FROM finalization_dispatch WHERE archive_id=?",(lease["archive_id"],))
             conn.execute("INSERT INTO finalization_deferrals VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET until_at=max(until_at,excluded.until_at)",
                          (lease["archive_id"],lease["actor_id"],lease["task_key"],(at+timedelta(minutes=10)).isoformat()))
-    deferrals={}
-    for row in conn.execute("SELECT archive_id,task_key,actor_id FROM finalization_deferrals WHERE until_at>?",(at.isoformat(),)):
-        deferrals.setdefault((row["archive_id"],row["task_key"]),set()).add(row["actor_id"])
+            continue
+        if not item or lease["actor_id"] not in item[1] or lease["task_key"]!=_key(item[0]) or not retrievable(item[0]):
+            conn.execute("DELETE FROM finalization_dispatch WHERE archive_id=?",(lease["archive_id"],))
+            continue
+        blocked=not migrated and item[0]["action"]=="FORMALIZE_OR_RETRY" and _legacy_block(conn,lease)
+        if blocked:
+            deferrals.setdefault((lease["archive_id"],lease["task_key"]),set()).add(lease["actor_id"])
+            conn.execute("DELETE FROM finalization_dispatch WHERE archive_id=?",(lease["archive_id"],))
+            conn.execute("INSERT INTO finalization_deferrals VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET until_at=max(until_at,excluded.until_at)",
+                         (lease["archive_id"],lease["actor_id"],lease["task_key"],(at+timedelta(minutes=10)).isoformat()))
+    by_archive={a["archive_id"]:a for a in prepared_archives}
+    def impact(task, worker):
+        # A new formalization is a new attempt. Only source authors are
+        # necessarily excluded before a new formal target is chosen.
+        authors=by_archive[task["archive_id"]].get("source_authors",())
+        return coverage.impact(roster,authors,worker)
     for task,eligible in tasks:
+        if task["action"]=="FORMALIZE_OR_RETRY":
+            # Feasibility precedes quota, delegation and tie-breaking.
+            # Do not revoke an already granted lease on presence changes.
+            protected={w for w in eligible if impact(task,w)["exhausts"]}
+            if actor in protected:
+                coverage.trace(svc,"reserve_reviewer",actor,task,**impact(task,actor))
+            eligible.difference_update(protected)
         eligible.difference_update(deferrals.get((task["archive_id"],_key(task)),()))
     tasks=[(task,eligible) for task,eligible in tasks if eligible]
     # Scale by actionable unique archives, not asynchronous jobs or blocked candidates.
@@ -246,6 +304,10 @@ def finalization_assignment(svc,conn,actor,at,*,proof_peers=(),prepared_archives
     leases=list(conn.execute("SELECT * FROM finalization_dispatch ORDER BY expires_at,archive_id"))
     # Never evict another live assignment just because the queue shrank.
     mine=next((x for x in leases if x["actor_id"]==actor),None)
+    if handoff_only and mine and not available[mine["archive_id"]][0].get("handoff"):
+        return None
+    if existing_only and not mine:
+        return None
     if not mine and len(leases)<cap:
         occupied={x["archive_id"] for x in leases}
         from .worker_identity import family_of
@@ -254,6 +316,28 @@ def finalization_assignment(svc,conn,actor,at,*,proof_peers=(),prepared_archives
         # without preempting existing leases or bypassing the capacity cap.
         urgent=next(([item] for item in tasks if item[0].get("handoff") and actor in item[1]
                      and item[0]["archive_id"] not in occupied and retrievable(item[0])),[])
+        if handoff_only and not urgent:
+            coverage.trace(svc, "deferred_busy_or_stale", actor)
+            return None
+        # Calculate willing workers once, before reserving family slots.
+        # Otherwise a free worker can reserve the last slot for an author
+        # who in turn expects that same worker to perform the job.
+        preferred=frozenset()
+        if not urgent and return_topic:
+            from . import research_priority
+            preferred=research_priority.preferred_ids()
+            peers=roster-preferred
+            for task,eligible in tasks:
+                if task["archive_id"] in occupied or not (eligible & (peers-busy)):
+                    continue
+                # Mirror proof_peers' two-worker preference. Even one
+                # available delegate suffices for an author's own target.
+                if len(peers)>=2 and not (task["action"]=="FORMALIZE_OR_RETRY"
+                                          and task.get("previous_attempt_count",0)>0):
+                    eligible.difference_update(preferred)
+                elif task["action"]=="FORMALIZE_OR_RETRY":
+                    authors=by_archive[task["archive_id"]].get("source_authors",())
+                    eligible.difference_update(preferred.intersection(authors))
         # At high load balance family slots symmetrically whenever eligible:
         # each family is guaranteed at least cap//2 slots; odd slots are first-come.
         # If a family has no eligible remaining work, use any available worker.
@@ -299,6 +383,16 @@ def finalization_assignment(svc,conn,actor,at,*,proof_peers=(),prepared_archives
             def retry(t): return t["action"]=="FORMALIZE_OR_RETRY" and t.get("previous_attempt_count",0)>0
             if not any(retry(available[x["archive_id"]][0]) for x in leases):
                 ordered=sorted(tasks,key=lambda item:not retry(item[0]))
+        # Prefer jobs that retain two reviewers within the same stage.
+        # A sole remaining reviewer is never consumed by a new auto-lease.
+        if not urgent and ordered is tasks:
+            slots = [i for i,(t,e) in enumerate(ordered)
+                     if actor in e and t["action"]=="FORMALIZE_OR_RETRY"]
+            ordered = list(ordered)
+            viable = sorted((ordered[i] for i in slots),
+                            key=lambda item: impact(item[0],actor)["scarce"])
+            for i,item in zip(slots,viable):
+                ordered[i] = item
         for task,eligible in ordered:
             # Soft priority: protect proof time when an independent complementary
             # worker can take this task. Hard formalization retries and tasks
@@ -309,13 +403,61 @@ def finalization_assignment(svc,conn,actor,at,*,proof_peers=(),prepared_archives
             if actor in eligible and task["archive_id"] not in occupied and retrievable(task):
                 expiry=(at+timedelta(minutes=20)).isoformat()
                 conn.execute("INSERT INTO finalization_dispatch VALUES (?,?,?,?,?)",(task["archive_id"],actor,_key(task),at.isoformat(),expiry))
+                if (return_topic and task["action"]=="FORMALIZE_OR_RETRY"
+                        and (actor in preferred or actor in by_archive[task["archive_id"]].get("source_authors",()))):
+                    conn.execute("""INSERT INTO formalization_return VALUES(?,?,?,?)
+                        ON CONFLICT(actor_id) DO UPDATE SET problem_id=excluded.problem_id,
+                        archive_id=excluded.archive_id,assigned_at=excluded.assigned_at""",
+                        (actor,return_topic,task["archive_id"],at.isoformat()))
                 mine={"archive_id":task["archive_id"],"actor_id":actor,"expires_at":expiry}
                 break
-    if not mine: return None
+    if not mine:
+        coverage.trace(svc, "capacity" if len(leases)>=cap else "no_match", actor)
+        return None
     task=dict(available[mine["archive_id"]][0])
     task.pop("_excluded",None)
+    coverage.trace(svc, "selected", actor, task, capacity=cap)
     return {**task,"required_tools":_REQUIRED[task["action"]],"instruction":_INSTRUCTIONS[task["action"]]+' Retrieve with get_finalization_target(archive_id="assigned", worker_handle=your existing handle) to avoid transcription errors. Verify exact returned hashes; never substitute another target. Call next_research_problem after a real attempt or stage completion. Lease expires automatically; it is not proof evidence.',
             "finalization_lease_expires_at":mine["expires_at"],"finalization_capacity":cap,"actionable_backlog":backlog}
+
+def resume_topic(svc,conn,actor,at):
+    """One-shot continuation. A return marker grants no work or proof authority."""
+    from . import team
+    marker=conn.execute("SELECT * FROM formalization_return WHERE actor_id=?",(actor,)).fetchone()
+    if not marker:
+        return None
+    lease=conn.execute("SELECT * FROM finalization_dispatch WHERE actor_id=?",(actor,)).fetchone()
+    same=lease and all(lease[k]==marker[k] for k in ("archive_id","assigned_at"))
+    from . import v4_trials
+    blocked=same and not v4_trials.active(conn) and _legacy_block(conn,lease)
+    if same and lease["expires_at"]>at.isoformat() and not blocked:
+        submitted=conn.execute("""SELECT 1 FROM formalization_attempts WHERE archive_id=?
+            AND actor_id=? AND created_at>=? LIMIT 1""",(marker["archive_id"],actor,marker["assigned_at"])).fetchone()
+        if not submitted:
+            return None
+        # A submitted attempt ends this authoring turn, including a fast
+        # failed check. Normal verification recovery stays in the queue.
+        conn.execute("DELETE FROM finalization_dispatch WHERE actor_id=? AND archive_id=? AND assigned_at=?",
+                     (actor,marker["archive_id"],marker["assigned_at"]))
+    elif same:
+        # Retain cooldown on expiry and verified legacy obstacle reports.
+        conn.execute("DELETE FROM finalization_dispatch WHERE actor_id=?",(actor,))
+        conn.execute("""INSERT INTO finalization_deferrals VALUES(?,?,?,?)
+            ON CONFLICT DO UPDATE SET until_at=max(until_at,excluded.until_at)""",
+            (lease["archive_id"],actor,lease["task_key"],(at+timedelta(minutes=10)).isoformat()))
+    # Revalidate with the team dispatcher. A required preflight is a
+    # prerequisite, not the return itself. Keep the marker until research.
+    task=None
+    if (not lease or same) and team.focus(conn)==marker["problem_id"]:
+        current=team.dispatch(svc,conn,actor,at)
+        if current and current.get("problem_id")==marker["problem_id"]:
+            if current["action"]=="PREFLIGHT":
+                return current
+            if current["action"]=="RESEARCH":
+                task=current
+    conn.execute("DELETE FROM formalization_return WHERE actor_id=?",(actor,))
+    return task
+
 
 def pending_reconsideration(conn,pid,at):
     row=conn.execute("SELECT * FROM closure_reconsiderations WHERE problem_id=? ORDER BY opened_at DESC LIMIT 1",(pid,)).fetchone()

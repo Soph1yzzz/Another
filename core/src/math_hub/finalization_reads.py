@@ -29,9 +29,17 @@ def summarize_archives(svc, conn, rows, _archive_status):
     cache={}
     result=[]
     from .snapshot_reads import check_budget
+    from . import finalization_coverage as coverage, team
+    enrolled, active = coverage.pools(conn,team.now())
     for r in rows:
         check_budget()
-        item=_archive_status(svc,conn,r["archive_id"],trusted_cache=cache)
+        item=_archive_status(svc,conn,r["archive_id"],trusted_cache=cache,scheduler=True)
+        for key in ("source_authors","excluded_auditors","lane_review"):
+            item.pop(key,None)
+        for v in item.get("attempts",()):
+            if v.get("missing_families"):
+                v["review_capacity"] = coverage.describe(v,enrolled,active)
+            v.pop("excluded_reviewers",None)
         if "attempts" in item:
             attempts=item["attempts"]
             item["attempt_count"]=len(attempts)

@@ -483,6 +483,7 @@ def _evaluate(svc,conn,attempt_id,*,prepared=None,trusted_cache=None,semantic_se
         else:
             status="WAITING_SOURCE_DEPENDENCY_CERTIFICATION"
         result = dict(attempt_id=attempt_id, status=status, binding_hash=bh,
+                      alignment_since=min((r["created_at"] for r in reviews), default=e["created_at"]),
                       evidence_id=e["evidence_id"], formal_claim_id=x["formal_claim_id"],
                       formal_artifact_id=x["formal_artifact_id"], missing_families=missing,
                       alignment_policy="legacy" if legacy and not ready else "dual", dual_ready=ready, alignment_count=len(reviews))
@@ -524,10 +525,13 @@ def record_formal_alignment(svc,*,attempt_id,evidence_id,expected_binding_hash,v
         _event(svc,conn,a,"FORMAL_ALIGNMENT_REVIEWED",id,actor_id,session_id,{"verdict":verdict,"binding_hash":expected_binding_hash})
         _revoke_all_invalid(svc,conn,a["problem_id"])
         if verdict=="REJECT":
-            return {"attempt_id":attempt_id,"evidence_id":evidence_id,"binding_hash":expected_binding_hash,"status":"ALIGNMENT_REJECTED"}
-        result=_evaluate(svc,conn,attempt_id)
-        adversarial.enqueue(svc,conn,attempt_id,result)
-        return result
+            result={"attempt_id":attempt_id,"evidence_id":evidence_id,"binding_hash":expected_binding_hash,"status":"ALIGNMENT_REJECTED"}
+        else:
+            result=_evaluate(svc,conn,attempt_id)
+            adversarial.enqueue(svc,conn,attempt_id,result)
+    from .finalization_coverage import trace
+    trace(svc,"review_committed",actor_id,{"action":"SEMANTIC_ALIGNMENT","binding_hash":expected_binding_hash},verdict=verdict)
+    return result
 
 def _archive_status(svc,conn,archive_id,detail=False,*,advisory=False,scheduler=False,trusted_cache=None,detail_attempt_id=None):
     # Each archive has an independent trust-work budget. Caller-supplied
@@ -536,6 +540,8 @@ def _archive_status(svc,conn,archive_id,detail=False,*,advisory=False,scheduler=
     try:
         a,t,h,r,authors,rh=_source(svc,conn,archive_id,full_attachments=not advisory,budget=trusted_cache)
         result={"archive_id":archive_id,"problem_id":a["problem_id"],"target_hash":h,"review_hash":rh}
+        if scheduler:
+            result["source_authors"] = sorted(authors)
         if "adversarial_audit" in t:
             result["research_mode"]="ADVERSARIAL_AUDIT"
             result["audit_classification"]=t["adversarial_audit"]["finding"]["classification"]
@@ -611,6 +617,8 @@ def get_finalization_target(svc,archive_id,*,actor_id=None,attempt_limit=10,atte
         if selected and selected.get("status") != "FORMALLY_CERTIFIED":
             if "alignment_reviews" in selected:
                 selected["alignment_reviews"] = [r for r in selected["alignment_reviews"] if r["verdict"]=="REJECT"]
+        from .finalization_coverage import trace
+        trace(svc, "retrieved", actor_id, selected or result)
         if compact_content: research_cycle.compact_artifact_content(result)
         return result
 
