@@ -156,7 +156,8 @@ def test_audit_formal_pipeline_and_copy_queue(h):
     assert x["status"]=="WAITING_SEMANTIC_ALIGNMENT"
     align={"attempt_id":attempt,"evidence_id":x["evidence_id"],"expected_binding_hash":x["binding_hash"],"verdict":"PASS","checks":{k:"Verified precise source and refutation" for k in q["alignment_checks"]}}
     with pytest.raises(PermissionBoundaryError):work(0,"record_formal_alignment",**align)
-    assert work(1,"record_formal_alignment",**align)["status"]=="FORMALLY_CERTIFIED"
+    assert work(1,"record_formal_alignment",**align)["status"]=="WAITING_SEMANTIC_ALIGNMENT"
+    assert work(2,"record_formal_alignment",**align)["status"]=="FORMALLY_CERTIFIED"
     assert work(0,"list_audit_findings",problem_id=p)[0]["status"]=="AUDIT_FORMALLY_SUPPORTED"
     copy=work(0,"list_deferred_revalidation",problem_id=old)
     assert len(copy)==1 and copy[0]["status"]=="WAITING_EXTERNAL_CONFIRMATION" and copy[0]["current_support"]

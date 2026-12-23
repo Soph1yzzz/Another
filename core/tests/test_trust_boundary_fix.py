@@ -82,10 +82,12 @@ def test_separate_source_certificate_unlocks_existing_signed_parent(hub):
     j=hub.request_verification(problem_id=p2,claim_id=fc2,artifact_id=fa2,target_declaration="b",after_attempt_id=x2,**as_(0))["job_id"]
     sign(hub,j)
     assert f.get_finalization_target(hub,ar2,attempt_id=x2)["selected_attempt"]["status"]=="WAITING_SOURCE_DEPENDENCY_CERTIFICATION"
-    assert review(hub,x,q,"PASS")["status"]=="FORMALLY_CERTIFIED"
+    assert review(hub,x,q,"PASS")["status"]=="WAITING_SEMANTIC_ALIGNMENT"
+    assert review(hub,x,q,"PASS",actor=2)["status"]=="FORMALLY_CERTIFIED"
     q2=f.get_finalization_target(hub,ar2,attempt_id=x2)["selected_attempt"]
     assert q2["status"]=="WAITING_SEMANTIC_ALIGNMENT"
-    assert review(hub,x2,q2,"PASS",actor=3)["status"]=="FORMALLY_CERTIFIED"
+    assert review(hub,x2,q2,"PASS",actor=3)["status"]=="WAITING_SEMANTIC_ALIGNMENT"
+    assert review(hub,x2,q2,"PASS",actor=2)["status"]=="FORMALLY_CERTIFIED"
     with hub.db.read_tx() as conn:
         assert not f._trusted(hub,conn,c)
         assert f.require_certification(hub,conn,p2,fc2)["status"]=="FORMALLY_CERTIFIED"
@@ -115,7 +117,8 @@ def test_original_author_noop_review_and_semantic_excluded(hub):
     sign(hub,j)
     q=f.get_finalization_target(hub,ar,attempt_id=x)["selected_attempt"]
     with pytest.raises(PermissionBoundaryError): review(hub,x,q,"PASS",actor=0)
-    assert review(hub,x,q,"PASS",actor=4)["status"]=="FORMALLY_CERTIFIED"
+    assert review(hub,x,q,"PASS",actor=4)["status"]=="WAITING_SEMANTIC_ALIGNMENT"
+    assert review(hub,x,q,"PASS",actor=3)["status"]=="FORMALLY_CERTIFIED"
 
 def test_invalid_graph_writes_atomic_and_pinned(hub):
     p=_problem(hub,"graph")

@@ -157,7 +157,7 @@ def policy_key(svc,conn=None):
             st=v4_migration.migration_state(c)
             if st['migrated']:
                 v4_tag=f"{st['mode']}:{st['generation']}:{st['cursor']}"
-    return 'archive-advisory-v4-dispatch6:'+PROFILE_SHA256+':'+hashlib.sha256(key).hexdigest()+':'+v4_tag
+    return 'archive-advisory-v4-dual7:'+PROFILE_SHA256+':'+hashlib.sha256(key).hexdigest()+':'+v4_tag
 
 
 def _valid_summary(value,archive_id):
@@ -188,7 +188,10 @@ def _valid_summary(value,archive_id):
                 if not isinstance(d,dict) or d.get("state") not in ("PENDING","REJECTED","STALE","NO_SOURCE"): return False
                 if not all(string(d.get(k)) for k in ("claim_id","hash","problem_id","reason","repair")): return False
                 if type(d.get("version"))!=int or d["version"]<1: return False
-        if state=='WAITING_SEMANTIC_ALIGNMENT' and not strings(a.get('excluded_reviewers')): return False
+        if state=='WAITING_SEMANTIC_ALIGNMENT' or (state=='FORMALLY_CERTIFIED' and a.get('missing_families')):
+            if not strings(a.get('excluded_reviewers')) or not string(a.get('binding_hash')): return False
+            if a.get('missing_families') not in (['gpt'],['neon'],['gpt','neon']): return False
+        if 'requires_alignment' in a and not strings(a['requires_alignment']): return False
         if state=='WAITING_TRUSTED_VERIFICATION':
             if not all(string(a.get(k)) for k in ('formal_claim_id','formal_artifact_id')): return False
             if 'job' not in a: return False
@@ -233,7 +236,7 @@ def advisory_status(svc,conn,archive_id,*,trusted_cache=None,key=None,prefetched
     if 'lane_review' in value:
         compact['lane_review']={k:value['lane_review'][k] for k in ('author_actor_id','reviewer_actor_id')}
     if 'attempts' in value:
-        compact['attempts']=[{k:a[k] for k in ('attempt_id','status','excluded_reviewers','job','formal_claim_id','formal_artifact_id','target_declaration','source_dependency_diagnostics') if k in a} for a in value['attempts']]
+        compact['attempts']=[{k:a[k] for k in ('attempt_id','status','excluded_reviewers','binding_hash','missing_families','requires_alignment','alignment_count','job','formal_claim_id','formal_artifact_id','target_declaration','source_dependency_diagnostics') if k in a} for a in value['attempts']]
     if prepared is False:  # snapshot-only summaries have no durable invalidation index
         return compact
     # An incomplete closure is never published. Include all historical

@@ -6,10 +6,11 @@ from .models import ConflictError, NotFoundError
 
 
 def event(c, kind, id, typ):
-    rows = c.execute(
+    from .snapshot_reads import rows as read_rows
+    rows = read_rows(c,
         "SELECT * FROM events WHERE entity_type=? AND entity_id=? AND event_type=? ORDER BY event_id LIMIT 2",
         (kind, id, typ),
-    ).fetchall()
+    )
     return rows[0] if len(rows) == 1 else None
 
 

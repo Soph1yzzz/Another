@@ -23,6 +23,7 @@ def test_shared_formal_invalidation(hub,mutation):
     y=submit(B,hb)
     q0=f.get_finalization_target(h,A,attempt_id=x)["selected_attempt"]
     t.review(h,x,q0,"PASS",4)
+    t.review(h,x,q0,"PASS",1)
     with h.db.write_tx() as q:
         ac.advisory_status(h,q,A)
         assert q.execute("SELECT 1 FROM archive_status_cache WHERE archive_id=?",(A,)).fetchone()

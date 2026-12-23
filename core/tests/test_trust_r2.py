@@ -14,7 +14,8 @@ def _certify(h, i, deps=()):
     decl = "lem" + str(i)
     fc, fa = formal(h, p, decl)
     x, q = complete(h, p, fc, fa, ar, t, decl)
-    assert review(h, x, q, "PASS")["status"] == "FORMALLY_CERTIFIED"
+    assert review(h, x, q, "PASS")["status"] == "WAITING_SEMANTIC_ALIGNMENT"
+    assert review(h, x, q, "PASS", actor=2)["status"] == "FORMALLY_CERTIFIED"
     return p, c, ar, fc, fa, x, q
 
 
@@ -95,7 +96,8 @@ def test_repackaged_formal_and_new_content(hub):
     changed = new_art("theorem lem1 : True := by exact True.intro")
     y, z = complete(hub,p,fc,changed,ar,t,"lem1")
     assert z["evidence_id"] != q["evidence_id"]
-    assert review(hub,y,z,"PASS")["status"] == "FORMALLY_CERTIFIED"
+    assert review(hub,y,z,"PASS")["status"] == "WAITING_SEMANTIC_ALIGNMENT"
+    assert review(hub,y,z,"PASS",actor=2)["status"] == "FORMALLY_CERTIFIED"
 
 
 def test_ambiguous_history_is_not_reconstructed(hub):

@@ -40,7 +40,8 @@ def scan(svc, conn, actor_id, deadline, *, queue_entries, pending_review):
     key=archive_cache.policy_key(svc,conn)
     for item in archive_cache.advisory_scan(svc,conn,key=key,prepared=False):
         # A blocked candidate has no scheduler action.
-        if item.get("status") in ("WAITING_LANE_AUDIT","FORMALIZATION_QUEUE"):
+        if (item.get("status") in ("WAITING_LANE_AUDIT","FORMALIZATION_QUEUE")
+                or any(v.get("missing_families") for v in item.get("attempts",()) if v["status"]=="FORMALLY_CERTIFIED")):
             size+=len(canonical_json(item).encode())
             summaries.append(item)
         if size>32*1024**2 or time.monotonic()>deadline:

@@ -71,6 +71,8 @@ class HubDatabase:
                 _migrate_schema(
                     conn, rotate_legacy_credentials=_rotate_legacy_credentials
                 )
+                from .semantic_quorum import freeze_previous_policy
+                freeze_previous_policy(conn)
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")

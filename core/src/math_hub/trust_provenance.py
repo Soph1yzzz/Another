@@ -1,6 +1,6 @@
 """Author independence from immutable revision and artifact provenance."""
 from .models import ConflictError
-from .snapshot_reads import row as _row
+from .snapshot_reads import row as _row, rows as _rows
 
 MAX_DEPENDENCY_DEPTH = 96
 MAX_DEPENDENCY_NODES = 4096
@@ -25,12 +25,12 @@ def authors(conn, claim_id, version=None, artifact_id=None):
         cid=c["claim_id"]
         if cid in seen: raise ConflictError("Cyclic author provenance")
         seen.add(cid)
-        for row in conn.execute("""SELECT actor_id FROM claim_revisions WHERE claim_id=?
+        for row in _rows(conn,"""SELECT actor_id FROM claim_revisions WHERE claim_id=?
           AND created_at<=? AND (content_hash=? OR (? AND version=1))""",
           (cid,revision["created_at"],revision["content_hash"],cid==claim_id)):
             out.add(row["actor_id"])
         if artifact:
-            for row in conn.execute("""SELECT actor_id FROM artifacts
+            for row in _rows(conn,"""SELECT actor_id FROM artifacts
                 WHERE claim_id=? AND kind=? AND content_hash=? AND created_at<=?""",
                 (cid,artifact["kind"],artifact["content_hash"],artifact["created_at"])):
                 out.add(row["actor_id"])

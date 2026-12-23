@@ -75,7 +75,9 @@ def _remember(scope, rows, key, result):
     size = sum(map(sys.getsizeof, key[1])) + 256
     if result is not None:
         size += sum(map(sys.getsizeof, result))
-    if size <= 65536 and scope[3][0] + size <= 24 * 1024 ** 2:
+    # Keep room for repeated narrow provenance lookups late in large scans.
+    limit = (20 if size > 4096 else 24) * 1024 ** 2
+    if size <= 65536 and scope[3][0] + size <= limit:
         scope[3][0] += size
         rows[key] = result
 
@@ -95,6 +97,26 @@ def row(conn, sql, args):
         _remember(scope, rows, key, row)
         return row
     return rows[key]
+
+
+def rows(conn, sql, args):
+    """Reuse raw, complete row sets only during a pinned query-only read."""
+    check_budget()
+    scope = next_rows.get()
+    if scope is None or scope[0] is not conn:
+        return conn.execute(sql,args).fetchall()
+    key = ("many",sql,args)
+    cache = scope[1]
+    if key in cache:
+        return cache[key]
+    result = tuple(conn.execute(sql,args))
+    if len(result)<=64 and len(cache)<16384:
+        size = 320 + sum(map(sys.getsizeof,args))
+        size += sum(128 + sum(map(sys.getsizeof,r)) for r in result)
+        if size<=32768 and scope[3][0]+size <= (20 if size>4096 else 24)*1024**2:
+            scope[3][0]+=size
+            cache[key]=result
+    return result
 
 
 def tune_page_cache(conn):

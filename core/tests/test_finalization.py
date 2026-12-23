@@ -52,7 +52,8 @@ def test_real_finalization_chain(tmp_path,monkeypatch):
 
     align={"attempt_id":attempt,"evidence_id":q["evidence_id"],"expected_binding_hash":q["binding_hash"],"verdict":"PASS","checks":{k:"independently checked" for k in f.ALIGNMENT_CHECKS}}
     with pytest.raises(PermissionBoundaryError): f.record_formal_alignment(svc,**align,**as_("gpt-11111111111111111111111111111111"))
-    assert f.record_formal_alignment(svc,**align,**as_("neon-22222222222222222222222222222222"))["status"]=="FORMALLY_CERTIFIED"
+    assert f.record_formal_alignment(svc,**align,**as_("neon-22222222222222222222222222222222"))["status"]=="WAITING_SEMANTIC_ALIGNMENT"
+    assert f.record_formal_alignment(svc,**align,**as_("gpt-"+"3"*32))["status"]=="FORMALLY_CERTIFIED"
     assert f.record_formal_alignment(svc,**align,**as_("neon-22222222222222222222222222222222"))["status"]=="FORMALLY_CERTIFIED"
     with pytest.raises(ConflictError): f.record_formal_alignment(svc,**{**align,"verdict":"REJECT"},**as_("neon-22222222222222222222222222222222"))
     svc.certify_alignment(claim_id=fc,expected_claim_version=1,alignment_status="SUFFICIENT",notes="Exact True",human_actor_id="human")

@@ -192,6 +192,18 @@ def _install_tier_hint(conn):
     )
 
 
+def _profile_points(cost):
+    # epoch ms, completed files, logical bytes, guest read_bytes, Cached KiB,
+    # MemAvailable KiB, reader count. Keep file paths and proof data out.
+    data = cost.get("progress")
+    if not isinstance(data, list):
+        return []
+    return [point for point in data[:48] if isinstance(point,list) and len(point)==7
+            and all(type(n) is int and 0<=n<2**63 for n in point[:3])
+            and all(n is None or (type(n) is int and 0<=n<2**63) for n in point[3:6])
+            and type(point[6]) is int and point[6] in (1,2)]
+
+
 def _observe_attempt(db, kind, ref, ready, started, tick, memory, result, retry):
     """One local record per attempt, independent of truncated evidence excerpts."""
     try:
@@ -224,6 +236,9 @@ def _observe_attempt(db, kind, ref, ready, started, tick, memory, result, retry)
             if stage.get("stage")=="placement" and stage.get("reason") in ("exclusive","retry","mathlib","baseline"):
                 row["placement"]=stage["reason"]
                 row["age_ms"]=stage["age_ms"]
+            if stage.get("stage")=="wsl_cache_advice" and stage.get("trigger") in (
+                    "admission_gap","retry_gap","pre_run","post_run"):
+                row["advice_trigger"]=stage["trigger"]
             if stage.get("stage") in ("host_admission","wsl_cache_advice","admission"):
                 for field in ("host_available_mb","required_mb","guest_available_mb","host_available_before_mb",
                               "host_available_after_mb","guest_cache_before_mb","guest_cache_after_mb","busy",
@@ -244,6 +259,9 @@ def _observe_attempt(db, kind, ref, ready, started, tick, memory, result, retry)
             row["profile"] = {k: cost[k] for k in (
                 "files","bytes","scan_ns","read_sum_ns","digest_other_sum_ns","cpu_ns","start_ms","end_ms","advice_mb")
                 if type(cost.get(k)) is int and 0 <= cost[k] < 2**63}
+            points = _profile_points(cost)
+            if points:
+                row["profile"]["progress"] = points
             for phase in ("before","after"):
                 sample = cost.get(phase)
                 if isinstance(sample,dict):
@@ -251,6 +269,16 @@ def _observe_attempt(db, kind, ref, ready, started, tick, memory, result, retry)
                         "MemAvailable","Cached","Dirty","Writeback","SwapFree","pgfault","pgmajfault",
                         "pgpgin","pgpgout","pswpin","pswpout","read_bytes","write_bytes","iowait_ticks")
                         if type(sample.get(k)) is int and 0 <= sample[k] < 2**63}
+        timings=[]
+        for s in stages:
+            if s.get("stage") not in ("candidate","version","expected","checker","replay"):
+                continue
+            timings.append(dict(stage=s["stage"], **{k:s[k] for k in
+                ("wall_seconds","cpu_seconds","peak_child_rss_kib","peak_tree_rss_kib","wall_limit_seconds")
+                if type(s.get(k)) in (float,int) and 0<=s[k]<2**63}))
+        if timings:
+            row["lean_steps"]=timings[:12]+(timings[-1:] if len(timings)>12 else [])
+            row["lean_steps_omitted"]=len(timings)-len(row["lean_steps"])
         row["observed_end_ms"] = time.time_ns()//1000000
         folder = root / "data" / "diagnostics" / "lean"
         from . import observe
@@ -460,17 +488,18 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
         if guarded and (available is None or available < required):
             # Defer distant probes without touching the next job's pages.
             target = bounded_reclaim_mb(memory_mb, available)
+            trigger = "admission_gap" if target is not None else "retry_gap"
             if target is None:
                 from .memory_budget import retry_reclaim_mb
                 target = retry_reclaim_mb(memory_mb, available, prior_waits)
             if os.environ.get("MATH_HUB_WSL_CACHE_ADVICE") == "1":
                 if target:
-                    advice.append(_wsl_cache_advice(cmd, available, target_mb=target, bounded=True))
+                    advice.append(dict(_wsl_cache_advice(cmd, available, target_mb=target, bounded=True),trigger=trigger))
                 if advice:
                     available = windows_available_mb()
             discard = False
         elif discard and not streaming:
-            advice.append(_wsl_cache_advice(cmd,available))
+            advice.append(dict(_wsl_cache_advice(cmd,available),trigger="pre_run"))
             available=windows_available_mb()
         if not windows_admission(memory_mb,available) or available < required or (parallel==2 and (available is None or available<2048+2*(memory_mb+512))):
             if memory_mb>=8192 and parallel==1:
@@ -526,6 +555,8 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
                     advice.append(_wsl_cache_advice(cmd, host_after, target_mb=target, bounded=True))
                 else:
                     advice.append(_wsl_cache_advice(cmd,host_after))
+                if advice:
+                    advice[-1]["trigger"]="post_run"
         result.diagnostics=advice+result.diagnostics
         return result
     except subprocess.TimeoutExpired:

@@ -5,6 +5,7 @@ import uuid
 from .trust_provenance import MAX_DEPENDENCY_DEPTH
 from .db import canonical_json, sha256_text, utc_now
 from .models import ConflictError, NotFoundError, PermissionBoundaryError, CertificationError
+from . import semantic_quorum
 from . import research_cycle, novelty, adversarial, attachments
 from .trusted_profile import current_profile
 from . import finalization_reads as _finalization_reads, snapshot_reads
@@ -112,7 +113,7 @@ def _checks(values,keys,verdict):
             raise ValueError("checks."+key+" must be a nonblank string of at most 16000 characters; verdict is a separate top-level field")
 
 def _audits(conn,a,h,rh,authors,r):
-    rows=[dict(x) for x in conn.execute("SELECT * FROM final_lane_audits WHERE archive_id=? AND target_hash=? AND review_hash=? ORDER BY created_at,audit_id",(a["archive_id"],h,rh))]
+    rows=[dict(x) for x in snapshot_reads.rows(conn,"SELECT * FROM final_lane_audits WHERE archive_id=? AND target_hash=? AND review_hash=? ORDER BY created_at,audit_id",(a["archive_id"],h,rh))]
     return [x for x in rows if x["actor_id"] not in authors|{r["reviewer_actor_id"]}]
 
 def _mixed_review(r, auditor):
@@ -290,6 +291,7 @@ def _resolve_source(svc,conn,cid,expected,seen,work):
       WHERE a.claim_id=? AND ar.claim_id=? AND ar.claim_version=?
       AND a.status='ARCHIVED_CANDIDATE_NOT_CERTIFIED' ORDER BY a.archive_id""",(cid,cid,c["version"]))
     best=None
+    legacy=None
     for row in rows:
         aid=row[0]
         work.add_candidate()
@@ -307,7 +309,11 @@ def _resolve_source(svc,conn,cid,expected,seen,work):
                         if prepared[4]:
                             result=_evaluate(svc,conn,x[0],prepared=prepared,trusted_cache=work)
                             if result["status"]=="FORMALLY_CERTIFIED":
-                                return state("TRUSTED","Current source certification",aid)
+                                if result["dual_ready"]:
+                                    return state("TRUSTED","Current source certification",aid)
+                                legacy = dict(state("TRUSTED","Existing certificate; cross-family review pending",aid),
+                                              requires_alignment=result.get("requires_alignment") or [aid])
+                                continue
                             outcomes.append(state("PENDING","Waiting for semantic review",aid))
                         else:
                             outcomes.append(state("PENDING","Waiting for proof or downstream source certification",aid))
@@ -320,6 +326,7 @@ def _resolve_source(svc,conn,cid,expected,seen,work):
         except (ConflictError,NotFoundError,ValueError) as e:
             candidate=_source_error(state,e,aid)
         if best is None or candidate["state"]=="PENDING": best=candidate
+    if legacy is not None: return legacy
     if best is not None: return best
     # No archive at this revision. Only an exact signed formal result can
     # stand alone. A Lane objection vetoes semantic use, never kernel import.
@@ -454,14 +461,50 @@ def _evaluate(svc,conn,attempt_id,*,prepared=None,trusted_cache=None,semantic_se
                 log=latest["log_excerpt"]
                 result["error_summary"]=log[:500]+("\n...\n"+log[-500:] if len(log)>1000 else log[500:])
         return result
+    # Preserve the status of existing signed mappings while preventing a
+    # single-family certificate from satisfying a new chain transitively.
+    pending = set()
+    for cid, pin in t["dependency_snapshot"].items():
+        dep = _semantic_state(svc,conn,cid,pin,semantic_seen,trusted_cache)
+        pending.update(dep.get("requires_alignment", ()))
     candidates=[]
     for e in ev:
         bh=_binding(x,e)
         reviews=[dict(r) for r in conn.execute("SELECT * FROM formal_alignment_reviews WHERE attempt_id=? AND evidence_id=? AND binding_hash=?",(attempt_id,e["evidence_id"],bh)) if r["actor_id"] not in excluded]
-        candidates.append({"attempt_id":attempt_id,"status":"ALIGNMENT_REJECTED" if any(r["verdict"]=="REJECT" for r in reviews) else ("FORMALLY_CERTIFIED" if any(r["verdict"]=="PASS" for r in reviews) else "WAITING_SEMANTIC_ALIGNMENT"),"binding_hash":bh,"evidence_id":e["evidence_id"],"formal_claim_id":x["formal_claim_id"],"formal_artifact_id":x["formal_artifact_id"],"alignment_reviews":reviews})
-    # A semantic objection applies to the formal statement, not merely a replay.
-    if any(v["status"]=="ALIGNMENT_REJECTED" for v in candidates): return next(v for v in candidates if v["status"]=="ALIGNMENT_REJECTED")
-    return next((v for v in candidates if v["status"]=="FORMALLY_CERTIFIED"),candidates[0])
+        missing, legacy = semantic_quorum.decision(conn, reviews)
+        rejected = any(r["verdict"]=="REJECT" for r in reviews)
+        ready = not (missing or pending or rejected)
+        if rejected:
+            status="ALIGNMENT_REJECTED"
+        elif ready or legacy:
+            status="FORMALLY_CERTIFIED"
+        elif missing:
+            status="WAITING_SEMANTIC_ALIGNMENT"
+        else:
+            status="WAITING_SOURCE_DEPENDENCY_CERTIFICATION"
+        result = dict(attempt_id=attempt_id, status=status, binding_hash=bh,
+                      evidence_id=e["evidence_id"], formal_claim_id=x["formal_claim_id"],
+                      formal_artifact_id=x["formal_artifact_id"], missing_families=missing,
+                      alignment_policy="legacy" if legacy and not ready else "dual", dual_ready=ready, alignment_count=len(reviews))
+        if pending:
+            result["source_dependency_diagnostics"] = [
+                dict(dep,state="PENDING",repair="Complete the missing independent family review.")
+                for cid,pin in t["dependency_snapshot"].items()
+                for dep in [_semantic_state(svc,conn,cid,pin,semantic_seen,trusted_cache)]
+                if dep.get("requires_alignment")]
+            result.update(requires_alignment=sorted(pending),parent_proof_retained=True,
+                          parent_verification_required=False,
+                          reason="Complete cross-family alignment on existing source certificates. Keep the signed parent.")
+        if rejected:
+            return result
+        # Do not disclose a first review through the target or write receipt.
+        if ready:
+            result["alignment_reviews"]=reviews
+        candidates.append(result)
+    # An existing vote stays on its own signed evidence, even after another
+    # verification finishes. Never combine votes across different bindings.
+    return min(candidates, key=lambda v:(not v["dual_ready"],v["status"]!="FORMALLY_CERTIFIED",
+                                         len(v["missing_families"])))
 
 def record_formal_alignment(svc,*,attempt_id,evidence_id,expected_binding_hash,verdict,checks,actor_id,session_id):
     with svc.db.write_tx() as conn:
@@ -473,7 +516,7 @@ def record_formal_alignment(svc,*,attempt_id,evidence_id,expected_binding_hash,v
             return _evaluate(svc,conn,attempt_id)
         x,a,t,f,ev,excluded=_attempt(svc,conn,attempt_id)
         _checks(checks,ALIGNMENT_CHECKS+(adversarial.AUDIT_CHECKS if "adversarial_audit" in t else ()),verdict)
-        if actor_id in excluded: raise PermissionBoundaryError("Independent semantic reviewer required")
+        if actor_id in excluded or not semantic_quorum.reviewer_family(actor_id): raise PermissionBoundaryError("Independent semantic reviewer required")
         e=next((e for e in ev if e["evidence_id"]==evidence_id),None)
         if e is None or _binding(x,e)!=expected_binding_hash: raise ConflictError("Stale or unsigned formal evidence")
         id="align_"+uuid.uuid4().hex
@@ -564,6 +607,10 @@ def get_finalization_target(svc,archive_id,*,actor_id=None,attempt_limit=10,atte
         if result["status"] == "BLOCKED_OR_STALE" and lease:
             result["assigned_archive_id"] = lease["archive_id"]
             result["recovery"] = "Use next_research_problem to recover the blocked assignment." if explicitly_assigned or archive_id==lease["archive_id"] else 'Use get_finalization_target with archive_id="assigned", or next_research_problem if the assignment is blocked.'
+        selected = result.get("selected_attempt")
+        if selected and selected.get("status") != "FORMALLY_CERTIFIED":
+            if "alignment_reviews" in selected:
+                selected["alignment_reviews"] = [r for r in selected["alignment_reviews"] if r["verdict"]=="REJECT"]
         if compact_content: research_cycle.compact_artifact_content(result)
         return result
 
@@ -587,13 +634,13 @@ def _queue_page(svc, conn, problem_id, limit, offset):
                       (*args, limit, offset))
     return _finalization_reads.summarize_archives(svc, conn, rows, _archive_status)
 
-def require_certification(svc,conn,problem_id,claim_id=None):
+def require_certification(svc,conn,problem_id,claim_id=None,*,require_dual=False):
     if adversarial.source(conn,problem_id): raise CertificationError("Audit findings cannot mark a discovery problem solved")
     rows=conn.execute("SELECT f.attempt_id FROM formalization_attempts f JOIN research_archives a ON a.archive_id=f.archive_id WHERE a.problem_id=? AND (? IS NULL OR f.formal_claim_id=?) ORDER BY f.created_at DESC",(problem_id,claim_id,claim_id))
     for r in rows:
         try:
             v=_evaluate(svc,conn,r["attempt_id"])
-            if v["status"]=="FORMALLY_CERTIFIED": return v
+            if v["status"]=="FORMALLY_CERTIFIED" and (not require_dual or v["dual_ready"]): return v
         except (ConflictError,NotFoundError,ValueError): pass
     raise CertificationError("No current Lane audit + trusted formal verification + independent semantic alignment")
 
@@ -601,7 +648,7 @@ def approve(svc,conn,problem_id,actor,claim_world_first=False,attempt_id=None,ex
     if not attempt_id or not expected_binding_hash: raise CertificationError("Explicit attempt_id and binding hash required")
     x=_one(conn,"SELECT f.attempt_id,a.problem_id FROM formalization_attempts f JOIN research_archives a ON a.archive_id=f.archive_id WHERE f.attempt_id=?",(attempt_id,))
     v=_evaluate(svc,conn,attempt_id)
-    if x["problem_id"]!=problem_id or v["status"]!="FORMALLY_CERTIFIED" or v["binding_hash"]!=expected_binding_hash:
+    if x["problem_id"]!=problem_id or v["status"]!="FORMALLY_CERTIFIED" or not v["dual_ready"] or v["binding_hash"]!=expected_binding_hash:
         raise CertificationError("Selected publication target is stale or uncertified")
     if claim_world_first:
         x=_one(conn,"SELECT source_hash FROM formalization_attempts WHERE attempt_id=?",(v["attempt_id"],))
@@ -654,7 +701,7 @@ def next_advisory(svc,actor_id):
                     return {"action":"LANE_REAUDIT","archive_id":a["archive_id"],"required_tool":"record_lane_audit"}
             elif a["status"]=="FORMALIZATION_QUEUE":
                 for v in a["attempts"]:
-                    if v["status"]=="WAITING_SEMANTIC_ALIGNMENT" and actor_id not in v["excluded_reviewers"]:
+                    if v["status"]=="WAITING_SEMANTIC_ALIGNMENT" and semantic_quorum.eligible(actor_id,v):
                         return {"action":"SEMANTIC_ALIGNMENT","archive_id":a["archive_id"],"attempt_id":v["attempt_id"],"required_tool":"record_formal_alignment"}
                 from .scheduling import _repair_task
                 repair=_repair_task(a["attempts"])

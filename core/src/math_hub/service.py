@@ -1434,16 +1434,17 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
         sig_valid = (row.get("policy_version") in (3,4) and verify_ed25519(public_key_path(self.db), row)) or (row.get("policy_version") == 2 and verify_evidence_signature(self.verifier_secret, row))
         effective = row["verdict"] if sig_valid else "INVALID_SIGNATURE"
         if sig_valid:
-            claim = conn.execute("SELECT version, content_hash, problem_id FROM claims WHERE claim_id=?", (row["claim_id"],)).fetchone()
+            from .snapshot_reads import row as read_one
+            claim = read_one(conn,"SELECT version, content_hash, problem_id FROM claims WHERE claim_id=?", (row["claim_id"],))
             if budget is not None:
-                size=conn.execute("SELECT length(CAST(content AS BLOB)) FROM artifacts WHERE artifact_id=?",(row["artifact_id"],)).fetchone()
+                size=read_one(conn,"SELECT length(CAST(content AS BLOB)) FROM artifacts WHERE artifact_id=?",(row["artifact_id"],))
                 if size:budget.add_bytes(size[0])
-            artifact = conn.execute("SELECT content FROM artifacts WHERE artifact_id=?", (row["artifact_id"],)).fetchone()
+            artifact = read_one(conn,"SELECT content FROM artifacts WHERE artifact_id=?", (row["artifact_id"],))
             try:
                 if claim is None or claim["version"] != row["claim_version"] or claim["content_hash"] != row["claim_hash"] or artifact is None or sha256_text(artifact["content"]) != row["artifact_hash"] or self._dependency_snapshot(conn, row["claim_id"], claim["problem_id"],budget=budget) != json.loads(row["dependencies_snapshot_json"]):
                     effective = "STALE"
                 for dep_id, expected in json.loads(row["dependencies_snapshot_json"]).items():
-                    dep = conn.execute("SELECT version,content_hash FROM claims WHERE claim_id=?", (dep_id,)).fetchone()
+                    dep = read_one(conn,"SELECT version,content_hash FROM claims WHERE claim_id=?", (dep_id,))
                     if dep is None or dep["version"] != expected["version"] or dep["content_hash"] != expected["hash"]:
                         effective = "STALE"
             except (ConflictError, NotFoundError):
@@ -1682,7 +1683,7 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
                 raise NotFoundError(f"Claim {claim_id} not found for problem {problem_id}.")
 
             from . import finalization
-            final_gate = finalization.require_certification(self, conn, problem_id, claim_id)
+            final_gate = finalization.require_certification(self, conn, problem_id, claim_id, require_dual=True)
 
             # Gate 1: Math result kind cannot be merely computational or conditional
             if claim["math_result_kind"] not in (

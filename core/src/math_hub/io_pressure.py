@@ -110,6 +110,11 @@ def _monitor(stop,folder):
                     scale=1000 if key.endswith("_ms") else 1/1048576 if key=="wsl_mb" else 1
                     row[key]=round(v.value*scale,3)
             row.setdefault("wsl_mb",None)  # absent counter is not a zero sample
+            # Counterfactual samples only. Neither field grants admission.
+            if type(row.get("available_mb")) is int:
+                from .memory_budget import serial_host_floor_mb, STREAM_FLOOR_MB
+                row["host_gap_12_mb"]=serial_host_floor_mb(12288)-row["available_mb"]
+                row["host_gap_stream_mb"]=STREAM_FLOOR_MB-row["available_mb"]
             _record(row)
             ceiling = serial_tier_ceiling()
             row.update(disk_defer=disk_busy(), heavy_defer=ceiling is not None,

@@ -144,3 +144,38 @@ def test_dispatch_preserves_exception_under_storage_error(tmp_path,monkeypatch):
     with pytest.raises(sqlite3.OperationalError,match="original"):
         with tx_observe.trace_dispatch({"another/call_ref":"12345678:1"},"commit_result",tmp_path/"data/research_hub.db"):
             raise sqlite3.OperationalError("original")
+
+
+def test_profile_points_timing_is_bounded_and_sanitized(tmp_path,monkeypatch):
+    monkeypatch.setattr(v,"__file__",str(tmp_path/"src/math_hub/verifier.py"))
+    db=SimpleNamespace(db_path=tmp_path/"data/research_hub.db")
+    result=run()
+    point=[100,42,200,33,None,700,2]
+    result._profile_cost={"progress":[["secret"]*7,point,[-1]*7]+[point]*60}
+    result.diagnostics.extend([
+        {"stage":"wsl_cache_advice","trigger":"post_run","status":"ADVISED","advised_files":64},
+        {"stage":"candidate","module":"secret","cpu_seconds":1.2,"wall_seconds":4,"stderr":"secret"},
+        {"stage":"secret","cpu_seconds":12}])
+    v._observe_attempt(db,"verify","secret",1,2,time.monotonic(),8192,result,None)
+    raw=next((tmp_path/"data/diagnostics/lean").glob("*.jsonl")).read_text()
+    assert "secret" not in raw
+    row=json.loads(raw)
+    assert row["profile"]["progress"]==[point]*46
+    assert row["advice_trigger"]=="post_run"
+    assert row["lean_steps"]==[dict(stage="candidate",cpu_seconds=1.2,wall_seconds=4)]
+
+
+def test_slowest_sql_site_retained_without_values(tmp_path,monkeypatch):
+    monkeypatch.setattr(tx_observe,"_LOG",tmp_path)
+    import sqlite3
+    c=sqlite3.connect(":memory:",factory=tx_observe.Timed)
+    c._begin()
+    for line in range(48):
+        c._mark("SELECT",time.perf_counter()-0.00001,line)
+    c.create_function("wait_local",1,lambda _:time.sleep(.04))
+    c.execute("SELECT wait_local(?)",("secret",))
+    c.close()
+    raw=next(tmp_path.glob("timing-*.jsonl")).read_text()
+    assert "secret" not in raw and "wait_local" not in raw
+    record=json.loads(raw)
+    assert record["execute_omitted"] and record["slow_sites_us"][0][3]>=30000

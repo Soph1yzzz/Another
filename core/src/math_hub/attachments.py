@@ -40,7 +40,8 @@ def manifest(rows):
 def checked_rows(conn, artifact):
     import json
     meta = json.loads(artifact["metadata_json"])
-    rows = [tuple(r) for r in conn.execute("SELECT filename,kind,sha256,data FROM artifact_attachments WHERE artifact_id=? ORDER BY filename",(artifact["artifact_id"],))]
+    from .snapshot_reads import rows as read_rows
+    rows = [tuple(r) for r in read_rows(conn,"SELECT filename,kind,sha256,data FROM artifact_attachments WHERE artifact_id=? ORDER BY filename",(artifact["artifact_id"],))]
     if any(hashlib.sha256(data).hexdigest()!=digest for _,_,digest,data in rows):
         raise ConflictError("Attachment hash mismatch")
     if sorted(meta.get(KEY, []),key=lambda x:x["filename"]) != manifest(rows):

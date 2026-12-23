@@ -144,6 +144,7 @@ class Timed(sqlite3.Connection):
         self._holds=[]
         self._locks=[]
         self._sql_stats={}
+        self._slow_sites={}
         self._omitted=0
     def _mark(self,kind,start,line,err=None):
         stop=time.perf_counter()
@@ -170,6 +171,15 @@ class Timed(sqlite3.Connection):
         if kind=='BEGIN_WRITE' and err is None:self._lock=stop
         # execute() duration excludes later fetches. Keep separate from total.
         try:
+            # Keep the slowest sites even beyond the first 32 aggregates.
+            if stop-start>=0.020:
+                module=sys._getframe(2).f_globals.get("__name__","")
+                if not re.fullmatch(r"math_hub[.][a-z0-9_]{1,48}", module):
+                    module="other"
+                site=(module,kind,line)
+                self._slow_sites[site]=max(self._slow_sites.get(site,0),round((stop-start)*1000000))
+                if len(self._slow_sites)>8:
+                    del self._slow_sites[min(self._slow_sites,key=self._slow_sites.get)]
             key=(kind,line)
             if key in self._sql_stats or len(self._sql_stats)<32:
                 entry=self._sql_stats.setdefault(key,[0,0,0])
@@ -226,6 +236,7 @@ class Timed(sqlite3.Connection):
                 wait_ms=[r[3] for r in self._rows if r[0]=='BEGIN_WRITE'],
                 steps=self._rows[:10]+self._rows[10:][-3:],steps_omitted=max(0,len(self._rows)-13),
                 execute_us=[[k,n,*v] for (k,n),v in self._sql_stats.items()],
+                slow_sites_us=[[m,k,n,us] for (m,k,n),us in self._slow_sites.items()],
                 execute_omitted=self._omitted)
             if _LOG == observe.ROOT/"tx":
                 observe.submit("timing",record)

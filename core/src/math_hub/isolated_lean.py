@@ -217,6 +217,22 @@ def _hash_io_priority():
         pass
 
 
+def _profile_progress(cost, readers):
+    """Bounded samples at completed batch boundaries. Never decide trust."""
+    try:
+        now = time.monotonic_ns()
+        points = cost.setdefault("progress", [])
+        if len(points) >= 48 or now < cost.get("_next_sample_ns", 0):
+            return
+        cost["_next_sample_ns"] = now + 5_000_000_000
+        sample = _guest_sample()
+        points.append([time.time_ns()//1000000, cost["files"], cost["bytes"],
+                       sample.get("read_bytes"), sample.get("Cached"),
+                       sample.get("MemAvailable"), readers])
+    except Exception:
+        pass
+
+
 def verify_profile(home=None,*,discard_cache=False,cost=None,advice_mb=None,quiet=False):
     manifest=Path(__file__).with_name("trusted_environment.json")
     raw=manifest.read_bytes()
@@ -293,6 +309,8 @@ def verify_profile(home=None,*,discard_cache=False,cost=None,advice_mb=None,quie
                         cost["bytes"] += stats[0]
                         cost["read_sum_ns"] += stats[1]
                         cost["digest_other_sum_ns"] += stats[2] - stats[1]
+                if cost is not None:
+                    _profile_progress(cost, 1 if quiet else 2)
         if actual!=entries:
             keys=set(actual)^set(entries)
             changed=next(iter(keys),None) or next((k for k in actual if actual[k]!=entries[k]),"unknown")
@@ -755,6 +773,7 @@ def main() -> None:
         cost["cpu_ns"] = time.process_time_ns() - profile_cpu
         cost["end_ms"] = time.time_ns()//1000000
         cost["after"] = _guest_sample()
+        cost.pop("_next_sample_ns", None)
     if not (toolchain / "bin" / "lean").is_file():
         raise RuntimeError("Pinned Lean toolchain unavailable")
     timeout = max(1, min(600, int(req["timeout"])))
