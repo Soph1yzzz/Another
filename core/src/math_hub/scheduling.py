@@ -323,7 +323,9 @@ def finalization_assignment(svc,conn,actor,at,*,proof_peers=(),prepared_archives
         # Otherwise a free worker can reserve the last slot for an author
         # who in turn expects that same worker to perform the job.
         preferred=frozenset()
-        if not urgent and return_topic:
+        # An author with a free delegate can also be waiting for a new agenda.
+        # Only the broader research preference needs a live return topic.
+        if not urgent:
             from . import research_priority
             preferred=research_priority.preferred_ids()
             peers=roster-preferred
@@ -332,7 +334,7 @@ def finalization_assignment(svc,conn,actor,at,*,proof_peers=(),prepared_archives
                     continue
                 # Mirror proof_peers' two-worker preference. Even one
                 # available delegate suffices for an author's own target.
-                if len(peers)>=2 and not (task["action"]=="FORMALIZE_OR_RETRY"
+                if return_topic and len(peers)>=2 and not (task["action"]=="FORMALIZE_OR_RETRY"
                                           and task.get("previous_attempt_count",0)>0):
                     eligible.difference_update(preferred)
                 elif task["action"]=="FORMALIZE_OR_RETRY":

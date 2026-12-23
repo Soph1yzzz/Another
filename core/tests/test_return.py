@@ -394,3 +394,21 @@ def test_lane_handoff_waits_for_selected_preflight(hub,monkeypatch):
     assert r.next_research_problem(hub,**as_(2))["action"]=="PREFLIGHT"
     with hub.db.read_tx() as db:
         assert not scheduling.current_assignment(db,IDS[2])
+
+
+@pytest.mark.parametrize("delegate", [True, False])
+def test_team_wait_author_delegation(hub, monkeypatch, delegate):
+    from math_hub import research_priority
+    _, aid, _ = archive(hub, 12)
+    enable(hub, monkeypatch)
+    workers = IDS[:4] if delegate else IDS[:3]
+    monkeypatch.setattr(team, "active", lambda *a: workers)
+    monkeypatch.setattr(research_priority, "preferred_ids", lambda: frozenset([IDS[0]]))
+    # Initial enrollment has no selected agenda or return destination.
+    result = r.next_research_problem(hub, **as_(0))
+    if delegate:
+        assert result["action"] == "TEAM_WAIT"
+        result = r.next_research_problem(hub, **as_(1))
+    assert result["action"] == "FORMALIZE_OR_RETRY" and result["archive_id"] == aid
+    with hub.db.read_tx() as db:
+        assert not db.execute("SELECT 1 FROM formalization_return").fetchone()
