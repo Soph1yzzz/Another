@@ -20,6 +20,11 @@ TRIGGERS = {
 }
 OPERATIONAL_MODES = ('ACTIVE', 'READ_ONLY', 'ORDER_ONLY')
 
+# Optional for reads. Install only during the existing operator migration.
+_RESOURCE_INDEX = """CREATE INDEX IF NOT EXISTS idx_v4_trial_recent_block
+    ON v4_trial(closed_at)
+    WHERE assignment_kind='FINAL' AND action='FORMALIZE_OR_RETRY' AND state='BLOCKED'"""
+
 
 def statements(sql: str):
     buf = ''
@@ -183,10 +188,17 @@ def migrate(db) -> dict:
         if names:
             validate(conn, require_active=True)
             st = migration_state(conn)
-            if not v4_search.indexes_present(conn):
+            recent = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='v4_trial' "
+                "AND name='idx_v4_trial_recent_block'"
+            ).fetchone()
+            if not recent or not v4_search.indexes_present(conn):
+                if st['mode'] != 'ACTIVE':
+                    raise RuntimeError('Index migration requires ACTIVE mode')
                 if conn.execute("SELECT 1 FROM verification_jobs WHERE status IN ('QUEUED','RUNNING') LIMIT 1").fetchone() or conn.execute("SELECT 1 FROM lean_prechecks WHERE state IN ('QUEUED','RUNNING') LIMIT 1").fetchone():
                     raise RuntimeError('Index migration requires idle verifier queues')
                 v4_search.install_indexes(conn)
+                conn.execute(_RESOURCE_INDEX)
                 conn.execute("UPDATE v4_meta SET generation=generation+1,source_digest=?,updated_at=? WHERE component='core'",(schema_fingerprint(conn),utc_now()))
                 conn.execute("DELETE FROM archive_status_cache")
                 validate(conn,require_active=True)
@@ -208,6 +220,7 @@ def migrate(db) -> dict:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_v4_strategy_problem_order ON strategy_outcomes(problem_id,created_at DESC,outcome_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_v4_artifact_problem_kind_order ON artifacts(problem_id,kind,created_at DESC,artifact_id)")
         v4_search.install_indexes(conn)
+        conn.execute(_RESOURCE_INDEX)
         v4_trials.install_triggers(conn)
         # Scheduler caches have a different authoritative interpretation after migration.
         conn.execute("DELETE FROM archive_status_cache")

@@ -183,7 +183,18 @@ class ServiceReads:
 
     def list_artifacts(self, problem_id: str, limit: int = 100, offset: int = 0) -> list[dict]:
         with self.db.read_tx() as conn:
-            return [dict(r) for r in conn.execute("SELECT artifact_id, problem_id, claim_id, claim_version, branch_id, kind, title, content_hash, actor_id, created_at FROM artifacts WHERE problem_id=? ORDER BY created_at, artifact_id LIMIT ? OFFSET ?", (problem_id, max(1,min(limit,200)),max(0,offset)))]
+            # Page over the narrow index before opening any large artifact rows.
+            # The outer order is explicit, including ties at page boundaries.
+            rows = conn.execute(
+                """SELECT a.artifact_id, a.problem_id, a.claim_id, a.claim_version,
+                          a.branch_id, a.kind, a.title, a.content_hash, a.actor_id, a.created_at
+                   FROM (SELECT rowid AS rid FROM artifacts WHERE problem_id=?
+                         ORDER BY created_at, artifact_id LIMIT ? OFFSET ?) AS page
+                   CROSS JOIN artifacts AS a ON a.rowid=page.rid
+                   ORDER BY a.created_at, a.artifact_id""",
+                (problem_id, max(1, min(limit, 200)), max(0, offset)),
+            )
+            return [dict(row) for row in rows]
 
     def read_artifact(self, artifact_id: str, offset: int | None = None, limit: int = 12000) -> dict:
         with self.db.read_tx() as conn:

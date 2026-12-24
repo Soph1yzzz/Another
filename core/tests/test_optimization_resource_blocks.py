@@ -33,3 +33,11 @@ def test_exact_resource_blocks_are_soft_and_expire(hub,monkeypatch,workers,diffe
     assert assign(hub,3)["archive_id"]==aid
     with hub.db.read_tx() as c:
         assert s.recent_resource_blocks(c,datetime.now(timezone.utc)+timedelta(minutes=11))==set()
+        if expected:
+            first, last = (datetime.fromisoformat(x) for x in c.execute(
+                "SELECT min(closed_at), max(closed_at) FROM v4_trial WHERE state='BLOCKED'").fetchone())
+            tick = timedelta(microseconds=1)
+            assert s.recent_resource_blocks(c, last-tick) == set()
+            assert s.recent_resource_blocks(c, last) == {(aid, key)}
+            assert s.recent_resource_blocks(c, first+timedelta(minutes=10)) == {(aid, key)}
+            assert s.recent_resource_blocks(c, first+timedelta(minutes=10)+tick) == set()

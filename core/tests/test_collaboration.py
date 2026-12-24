@@ -102,12 +102,15 @@ def test_attachments_bound_to_archive_and_tamper_detection(hub):
     # Historical archive remains immutable even if the live database is tampered with.
     assert work("a","read_research_archive",archive_id=arc["archive_id"])["snapshot"]==snap
 
-def test_staged_stdio_catalog(tmp_path,monkeypatch):
+@pytest.mark.parametrize("migrated", [False, True])
+def test_staged_stdio_catalog(tmp_path, migrated):
     import json
     import os
     import subprocess
     root=Path(__file__).resolve().parents[1]
     launcher=root/"stdio.py"
+    if not launcher.is_file():
+        launcher=root.parent/"gateway"/"stdio.py"
     if not launcher.is_file():
         launcher=root.parent/"MCP謨ｰ蟄ｦ"/"stdio.py"
     if not launcher.is_file():
@@ -121,14 +124,21 @@ def test_staged_stdio_catalog(tmp_path,monkeypatch):
         token=family+"-isolated-test"
         (credentials/(family+".token")).write_text(token,encoding="utf-8")
         svc.register_actor(actor_id=family,display_name=family,role="AI",auth_token=token)
-    env={**os.environ,"PYTHONPATH":str(root/"src")}
+    env={k:v for k,v in os.environ.items() if not k.upper().startswith(("MATH_", "ANOTHER_", "PYTHON"))}
+    env.update(PYTHONPATH=str(root/"src"), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
+               MATH_HUB_WORKER_VAULT_DIR=str(data/"handoffs"))
+    if migrated:
+        from math_hub.v4_migration import migrate
+        migrate(svc.db)
+    else:
+        env["MATH_HUB_V4_LEGACY"]="1"
     reqs=[{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},{"jsonrpc":"2.0","id":2,"method":"tools/list"},{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_hub_capabilities","arguments":{}}}]
     for family in ("gpt","neon"):
         p=subprocess.run([sys.executable,"-u",str(launcher),family,str(tmp_path)],input="".join(json.dumps(r)+"\n" for r in reqs),text=True,encoding="utf-8",capture_output=True,env=env,timeout=20,check=True)
         results=[json.loads(line)["result"] for line in p.stdout.splitlines()]
-        assert results[0]["serverInfo"]["version"]=="3.9.2"
+        assert results[0]["serverInfo"]["version"]==("4.0.0" if migrated else "3.9.2")
         names={t["name"] for t in results[1]["tools"]}
-        assert len(names)==83
+        assert len(names)==(84 if migrated else 83)
         assert {"get_research_portfolio","record_discovery_survey"}<=names
         assert {"record_research_preflight","submit_novelty_report","review_novelty","get_novelty_status","send_research_message","list_research_messages","acknowledge_research_message","read_lane_review","read_artifact_attachment","get_hub_capabilities"}<=names
         assert not results[2].get("isError")
