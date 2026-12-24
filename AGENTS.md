@@ -1,4 +1,14 @@
-# Set up Another
+# Another
+
+## Preserve generality across mathematical problems
+
+Another supports research on open problems across mathematics. Erdős problems are one use case among many.
+
+Problem-specific optimizations are welcome, even when only one problem benefits. Keep their assumptions local to the cases where they hold. Narrow or reject an optimization if it limits the ability to select, study, review, or verify other problems, or weakens existing trust boundaries.
+
+When optimizing shared code, check the motivating case and a substantially different problem or workload. Distinguish gains measured on one workload from claims about the whole system.
+
+## Set up Another
 
 Read INSTALL.md first. Work in a fresh, private, user-owned folder. Verify the target path. Do not touch existing databases, credentials, running gateways, verifier services or WSL settings.
 
