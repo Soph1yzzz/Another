@@ -14,6 +14,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import node_precheck as single
 import node_trial as guard
+ssd = None
+if (HERE/"ssd-policy.json").exists():
+    import dual_ssd as ssd
 sys.path.pop(0)
 
 LIMIT = 16
@@ -98,6 +101,9 @@ def require_private(boot):
     if type(boot) is not str or not re.fullmatch(
             "[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", boot):
         raise ValueError("Invalid boot")
+    if ssd:
+        ssd.qualify(boot)
+        return
     for path, expected in ((BOOT_FILE.parent, stat.S_ISDIR), (BOOT_FILE, stat.S_ISREG)):
         meta = path.lstat()
         if meta.st_uid or meta.st_mode & 0o022 or not expected(meta.st_mode):
@@ -113,6 +119,8 @@ def dispatch(data, lean, libraries, permit, allowed):
         return managed(data, lean, libraries, permit, allowed)
     boot = data.pop("private_boot")
     require_private(boot)
+    if ssd:
+        ssd.qualify(boot, data["probe"], launching=True)
     if "probe" not in data:
         raise ValueError("Expected private preflight")
     hashes, _ = probe(data, data["probe"])
@@ -155,6 +163,18 @@ def admission(permit):
             yield
 
 
+def check_isolated(boot):
+    if ssd:
+        ssd.qualify(boot, launching=True)
+        return
+    sys.path.insert(0, str(HERE))
+    try:
+        from dual_scope import require_private_host
+        require_private_host(boot)
+    finally:
+        sys.path.pop(0)
+
+
 def receive_body(boot, timeout=16):
     # No job exists yet. A transport stall must unwind the admission lock
     # normally, unlike a fault in the sensor or compiler supervisor.
@@ -162,7 +182,9 @@ def receive_body(boot, timeout=16):
         raise TimeoutError
     previous = signal.signal(signal.SIGALRM, expired)
     try:
-        print(json.dumps({"accept":boot}), flush=True)
+        check_isolated(boot)
+        ack = {"accept":boot,"isolated":True}
+        print(json.dumps(ack), flush=True)
         return guard._read_packet(MAX_PACKET + 2048, timeout=timeout)
     except (TimeoutError, ConnectionError, ValueError):
         return None
@@ -182,6 +204,24 @@ def receive(lean, libraries, permit, allowed):
         data = json.loads(line)
         if type(data) is not dict:
             raise ValueError
+        isolated = data.pop("isolated", False)
+        if type(isolated) is not bool:
+            raise ValueError
+        if ssd and not isolated:
+            raise ValueError("Pilot is private only")
+        if not isolated and ("begin" in data or "private_boot" in data):
+            raise ValueError("Unqualified private protocol")
+        if isolated and "begin" not in data:
+            if "probe" not in data or "private_boot" not in data:
+                raise ValueError
+            check_isolated(data["private_boot"])
+            if sys.stdin.buffer.read(1):
+                raise ValueError
+            signal.alarm(0)
+            reply = dispatch(data, lean, libraries, permit, allowed)
+            if "ready" in reply:
+                reply["isolated"] = True
+            return reply
         if "begin" not in data:
             if sys.stdin.buffer.read(1):
                 raise ValueError
@@ -192,6 +232,8 @@ def receive(lean, libraries, permit, allowed):
         signal.alarm(0)
         boot = data["begin"]
         hashes, _ = probe(dict(batch=PROFILE, probe=data["hashes"]),data["hashes"])
+        if ssd:
+            ssd.qualify(boot, hashes, launching=True)
         allowed = PrivateBatch(boot, hashes)
         with admission(permit):
             guard.check_idle()
@@ -213,6 +255,7 @@ def receive(lean, libraries, permit, allowed):
             if data == {"cancel":True} and data["cancel"] is True:
                 return {"cancelled":True}
             require_private(boot)
+            check_isolated(boot)
         if (type(data) is not dict or "jobs" not in data or
                 [j["packet"]["request"]["sha256"] for j in data["jobs"]] != hashes):
             raise ValueError("Changed private batch")
@@ -224,6 +267,8 @@ def receive(lean, libraries, permit, allowed):
 class PrivateBatch(frozenset):
     def __new__(cls, boot, hashes):
         require_private(boot)
+        if ssd:
+            ssd.qualify(boot, hashes)
         obj = super().__new__(cls, hashes)
         obj.boot = boot
         return obj
@@ -273,6 +318,8 @@ def parse(data, allowed):
         if req["expires"] - time.time() < 62:
             raise TooLate
         ids.add(req["job"])
+    if ssd and len(jobs)>1:
+        raise ValueError("Heavy trial is serial per peer")
     return jobs
 
 
@@ -302,7 +349,9 @@ def run_unit(envelope, allowed, lean, libraries):
     sample = guard.sensors()
     if not healthy(sample, initial, fast):
         raise ValueError
-    if len(jobs) > min(capacity(initial, fast), capacity(sample, fast)):
+    if ssd and sample["memory"] < RESERVE + single.HEAVY_MIB:
+        return {"busy": True}
+    if len(jobs) > min(capacity(initial, fast), idle_slots(capacity(sample, fast))):
         # No child was started. Thermal or memory headroom changed at launch.
         return {"busy": True}
     group = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().strip().split("::/")[1]
@@ -347,6 +396,30 @@ def serve(data, lean, libraries, permit, allowed):
         return _serve(data, lean, libraries, permit, allowed)
 
 
+def idle_slots(slots):
+    if slots <= 0:
+        return 0
+    allowed = {f"cpu{i}" for i in os.sched_getaffinity(0)}
+    def sample():
+        result = {}
+        with open("/proc/stat", "r", encoding="ascii") as f:
+            for line in f:
+                fields = line.split()
+                if fields and fields[0] in allowed:
+                    ticks = list(map(int, fields[1:9]))
+                    result[fields[0]] = sum(ticks), ticks[3]
+        return result
+    start = sample()
+    time.sleep(.08)
+    end = sample()
+    free = 0.
+    for cpu in allowed & start.keys() & end.keys():
+        total, idle = (b-a for a,b in zip(start[cpu],end[cpu]))
+        if total>0 and 0<=idle<=total:
+            free += idle/total
+    return min(slots, int(free))
+
+
 def _serve(data, lean, libraries, permit, allowed):
     if "probe" in data:
         hashes, stamp = probe(data, allowed)
@@ -359,7 +432,7 @@ def _serve(data, lean, libraries, permit, allowed):
             if not guard.safe(s,s):
                 raise guard.SafetyHold
             return dict(ready=PROFILE, hashes=hashes, after=stamp, sample=s,
-                        slots=0 if RAMP.exists() else capacity(s, cooled(s)))
+                        slots=0 if RAMP.exists() else idle_slots(capacity(s, cooled(s))))
     try:
         jobs = parse(data, allowed)
     except TooLate:
@@ -375,7 +448,7 @@ def _serve(data, lean, libraries, permit, allowed):
         fast = cooled(initial)
         if not fast:
             raise guard.SafetyHold
-        if len(jobs) > capacity(initial,fast):
+        if (ssd and initial["memory"] < RESERVE + single.HEAVY_MIB) or len(jobs) > capacity(initial,fast):
             return {"busy": True}
         unit = guard._unit(68, quota=len(jobs)*100, gib=10, tasks=384)
         args = unit + ["-p","MemorySwapMax=0","-p","LimitCORE=0","-p","NoNewPrivileges=yes",
@@ -452,6 +525,15 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     signal.signal(signal.SIGHUP,signal.SIG_IGN)
     allowed = single.approved_hashes()
+    if ssd and sys.argv[1] != "--group":
+        cfg = ssd.qualify(BOOT_ID.read_text().strip(), launching=True)
+        if os.environ.get("SSH_ORIGINAL_COMMAND") == "retire":
+            (HERE/"retire").touch()
+            return {"retired": True}
+        hello = dict(pilot=cfg["nonce"], boot=cfg["boot"], until=cfg["expires"])
+        if cfg.get("scope")=="inline":
+            hello["scope"]="inline"
+        print(json.dumps(hello),flush=True)
     if sys.argv[1]=="--group":
         data = guard._read_packet(MAX_PACKET + 2048)
         if data[2] is not True:

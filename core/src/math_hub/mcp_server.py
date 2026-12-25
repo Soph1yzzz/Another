@@ -313,6 +313,14 @@ def _dispatch_tool(svc: ResearchHubService, name: str, args: dict[str, Any], *, 
     if name == "record_review" and args.get("expected_claim_version") is None:
         raise ValueError("expected_claim_version is required")
     result = _invoke_tool(svc, name, args, actor_id, handle)
+    # Optional diagnostics cannot turn a committed write into a client retry.
+    advice = vars(svc).get("draft_advice") if isinstance(svc, ResearchHubService) else None
+    if advice is not None and name in ("commit_result", "request_lean_precheck", "request_verification",
+                                        "read_artifact", "read_lean_precheck"):
+        try:
+            result = advice.observe(actor_id, name, args, result)
+        except Exception:
+            pass
     if name=="next_research_problem" and "receipt_status" not in result:
         required={"INBOX":["list_research_messages","send_research_message","acknowledge_research_message"],"PREFLIGHT":["record_research_preflight"],"NOVELTY_REPORT":["submit_novelty_report"],"NOVELTY_REVIEW":["review_novelty"],"VOTE":["get_research_vote","cast_research_vote"],"REVIEW":["get_lane_target","record_lane_review"],"ARCHIVE_READY":["archive_research"]}.get(result["action"],[])
         from . import scheduling
@@ -389,6 +397,11 @@ def run_stdio_server() -> None:
     sys.stdout.reconfigure(encoding="utf-8")
     db = HubDatabase(default_db_path())
     svc = ResearchHubService(db)
+    try:
+        from .draft_ledger import InlineHints
+        svc.draft_advice = InlineHints.connect(db.db_path)
+    except Exception:
+        pass  # Unavailable operator profile leaves the existing transport intact.
     from .v4_migration import validate
     with db.read_tx() as conn:
         migrated=validate(conn,require_active=os.environ.get("MATH_HUB_V4_LEGACY")!="1")

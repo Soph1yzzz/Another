@@ -72,12 +72,24 @@ class BeforeTransfer(ValueError):
         self.hold = hold
 
 
+def _authorized(confirm):
+    # This function is called only before a header or body write. Never
+    # classify failure of the actual body write as safe to release.
+    try:
+        return confirm is not None and confirm() is True
+    except Exception as exc:
+        raise BeforeTransfer("Authorization unavailable") from exc
+
+
 def send_packet(proc, message, confirm):
     if "private_boot" in message and "jobs" in message:
         body = message.copy()
         boot = body.pop("private_boot")
         hashes = [j["packet"]["request"]["sha256"] for j in body["jobs"]]
-        header = json.dumps(dict(begin=boot, hashes=hashes)).encode("ascii") + b"\n"
+        if body.pop("isolated", False) is not True:
+            raise BeforeTransfer("Private transport requires isolated ingress")
+        scope = {"isolated": True}
+        header = json.dumps(dict(begin=boot, hashes=hashes, **scope)).encode("ascii") + b"\n"
         try:
             proc.stdin.write(header)
             proc.stdin.flush()
@@ -85,9 +97,9 @@ def send_packet(proc, message, confirm):
             response = json.loads(ack) if ack.endswith(b"\n") else None
             if response == {"busy":True} and response["busy"] is True:
                 raise BeforeTransfer("Permit in use", hold=False)
-            if response != {"accept": boot}:
+            if response != {"accept": boot, **scope} or response["isolated"] is not True:
                 raise BeforeTransfer("Invalid admission response")
-            if confirm is None or not confirm():
+            if not _authorized(confirm):
                 proc.stdin.write(b'{"cancel":true}\n')
                 proc.stdin.close()
                 raise BeforeTransfer("Policy withdrawn", hold=False)
@@ -102,6 +114,13 @@ def send_packet(proc, message, confirm):
 
 def exchange(config, message, *, advisory=False, confirm=None):
     """The dedicated SSH account has a fixed server command. No command argument."""
+    # Permanent profiles remain public-only. A pilot has a distinct key and greeting.
+    if "private_boot" in message or "isolated" in message or "begin" in message:
+        raise BeforeTransfer("Operator transport is public-only")
+    return _exchange(config,message,advisory,confirm)
+
+
+def _exchange(config,message,advisory,confirm,hello=None):
     ssh = Path(os.environ["SystemRoot"]) / "System32/OpenSSH/ssh.exe"
     args = [str(ssh), "-F", str(config), "-T", "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
@@ -127,6 +146,18 @@ def exchange(config, message, *, advisory=False, confirm=None):
         timer.start()
         try:
             try:
+                cancelled_before_header = False
+                if hello is not None:
+                    try:
+                        if json.loads(proc.stdout.readline(256)) != hello:
+                            raise BeforeTransfer("Pilot mismatch")
+                        if (message.get("probe") or "jobs" in message) and not _authorized(confirm):
+                            cancelled_before_header = True
+                            raise BeforeTransfer("Expired before header", hold=False)
+                    except BeforeTransfer:
+                        raise
+                    except ValueError as exc:
+                        raise BeforeTransfer("No pilot response") from exc
                 send_packet(proc, message, confirm)
             except BeforeTransfer as exc:
                 try:
@@ -134,8 +165,16 @@ def exchange(config, message, *, advisory=False, confirm=None):
                         proc.stdin.close()
                 except BrokenPipeError:
                     pass
-                code = proc.wait(timeout=8)
+                try:
+                    code = proc.wait(timeout=8)
+                except subprocess.TimeoutExpired as timeout_error:
+                    raise BeforeTransfer("Unsent, shutdown unconfirmed") from timeout_error
                 reader.join(timeout=1)
+                if timer.finished.is_set():
+                    raise BeforeTransfer("Unsent, transport timeout") from exc
+                if cancelled_before_header and code==1:
+                    # No header or digest. The fixed peer rejects clean EOF.
+                    raise
                 if code:
                     try:
                         check_exit(code, diagnostic, timer.finished.is_set())

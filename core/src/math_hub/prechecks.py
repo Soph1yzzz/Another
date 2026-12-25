@@ -75,6 +75,9 @@ def _enqueue(conn, *, actor_id, artifact_id, target_declaration, formal_statemen
         raise ValueError("Precheck quota exceeded")
     if conn.execute("SELECT count(*) FROM lean_prechecks WHERE state IN ('QUEUED','RUNNING')").fetchone()[0]>=32:
         raise ValueError("Global precheck quota exceeded")
+    if upgrade:
+        from .draft_ledger import DispatchLog
+        DispatchLog.legacy_claim(conn,[(actor_id,artifact_id)])
     if row:
         conn.execute("DELETE FROM lean_precheck_retry_state WHERE precheck_id=?",(row["precheck_id"],))
         conn.execute("UPDATE lean_prechecks SET state='QUEUED',created_at=?,started_at=NULL,finished_at=NULL,diagnostics_json=? WHERE precheck_id=?",
@@ -122,6 +125,18 @@ def process_next(db, runner=None, *, resource_filter=None, stop_requested=None, 
             return None
         from .verifier import _install_tier_hint
         _install_tier_hint(conn)
+        # A restarted/independent worker sees the same isolated dispatch log.
+        # The authoritative verification queue never consults it.
+        from .draft_ledger import DispatchLog
+        import sqlite3
+        try:
+            held = getattr(db,"__dict__",{}).get("draft_held") or DispatchLog.paired(db)
+            snapshot = held() if held is not None else None
+        except (OSError, sqlite3.Error):
+            return None
+        if snapshot is not None:
+            conn.create_function("draft_held",2,snapshot)
+            predicate = f"({predicate}) AND NOT draft_held(p.actor_id,p.artifact_id)"
         row=conn.execute(
             "SELECT p.*,a.content,r.ready_at AS retry_at,COALESCE(r.memory_mb,e.memory_mb,?) AS memory_mb,e.memory_mb AS exclusive_mb,"
             "COALESCE(r.admission_waits,0) AS admission_waits "

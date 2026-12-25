@@ -437,6 +437,10 @@ def test_cooling_ramp_suspends_probe_without_claiming_a_job(pool,tmp_path,monkey
     assert cap.serve(packet,None,tmp_path,None,set())["slots"]==0
     ramp.unlink()
     monkeypatch.setattr(cap,"cooled",lambda _:True)
+    # This Windows simulation has no /proc/stat. Model fully idle cores.
+    import io
+    stats=iter("".join(f"cpu{i} 100 0 0 {idle} 0 0 0 0\n" for i in range(16)) for idle in (50,150))
+    monkeypatch.setattr(cap,"open",lambda *args,**kwargs:io.StringIO(next(stats)),raising=False)
     assert cap.serve(packet,None,tmp_path,None,set())["slots"]==16
 
 

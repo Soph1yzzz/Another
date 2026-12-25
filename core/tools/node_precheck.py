@@ -13,14 +13,20 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import node_trial as guard
+ssd = None
+if (HERE/"ssd-policy.json").exists():
+    import dual_ssd as ssd
 sys.path.pop(0)
 
 MAX_BYTES = 256 * 1024
 PROFILE = "advisory-v2:32db3ee7fcd0eb2895e1c8f8bd2a5427d05bf73a0471c7f62cd4227d25382a1a"
 MAX_TIME = 75
+HEAVY_MIB = 8192
 
 
 def approved_hashes():
+    if ssd:
+        return frozenset()
     # A no-swap compiler cgroup alone cannot protect the SSH receiver.
     # Require swap-free ingress for private work. Public declarations are
     # local operator policy, never provided by the Windows job packet.
@@ -62,13 +68,14 @@ def command(lean, libraries):
                         for i in range(count)):
         raise ValueError("Invalid library layout")
     paths = ":".join("/packages/" + str(i) for i in range(count))
+    limit = HEAVY_MIB if ssd else 3600
     return guard._sandbox(lean) + [
         "--ro-bind", str(libraries), "/packages", "--chdir", "/tmp",
         "--setenv", "LEAN_PATH", paths + ":/lean/lib/lean",
         "--setenv", "LEAN_SYSROOT", "/lean", "--setenv", "HOME", "/tmp",
         "--setenv", "LANG", "C.UTF-8", "/bin/sh", "-ec",
         '[ "$(/lean/bin/lean --version)" = "$1" ] || exit 70; '
-        'exec /lean/bin/lean --trust=0 -j1 --memory=3600 -DmaxHeartbeats=200000 --stdin',
+        f'exec /lean/bin/lean --trust=0 -j1 --memory={limit} -DmaxHeartbeats=200000 --stdin',
         "check", guard.LEAN_BUILD]
 
 
@@ -86,9 +93,9 @@ def watch(lean, libraries, initial, req, source):
     peak = max(sample["temp"], initial["temp"])
     # No raw diagnostics cross the boundary, even if a candidate prints arbitrary data.
     # A delayed stdin reader must not block sensor sampling or leave a partial pipe.
-    # Anonymous RAM under the unit's swap and memory limits. No pathname or journal.
-    with (os.fdopen(os.memfd_create("input"), "w+b") as draft,
-          os.fdopen(os.memfd_create("diagnostic"), "w+b") as log):
+    def scratch(label):
+        return ssd.scratch() if ssd else os.fdopen(os.memfd_create(label), "w+b")
+    with scratch("input") as draft, scratch("diagnostic") as log:
         draft.write(source)
         draft.seek(0)
         resource.setrlimit(resource.RLIMIT_FSIZE, (65536, 65536))
@@ -183,6 +190,8 @@ def main():
             initial, packet, boot = data
             require_private(boot)
             approved = {packet["request"]["sha256"]}
+            if ssd:
+                ssd.qualify(boot, approved)
         else:
             initial, packet = data
         req, raw = unpack(packet, approved)

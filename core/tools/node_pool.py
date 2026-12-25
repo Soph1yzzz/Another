@@ -36,7 +36,7 @@ class Budget:
                 return 0
             self.cooling = False
         n = 0
-        memory = min(8192, info["sample"]["memory"] - RESERVE)
+        memory = min(single.HEAVY_MIB, info["sample"]["memory"] - RESERVE)
         tasks = 300
         if info["slots"] == 1:
             memory, tasks = min(memory, 4096), 128
@@ -72,7 +72,7 @@ class Budget:
             tasks = math.ceil(reply["tasks"] / per_job)
             if n > 1:
                 if per_job == 1:
-                    mem = prev[0] if covered[0] else min(8192, mem)
+                    mem = prev[0] if covered[0] else min(single.HEAVY_MIB, mem)
                     tasks = prev[1] if covered[1] else min(300, tasks)
                 mem, tasks = max(prev[0], mem), max(prev[1], tasks)
             else:
@@ -82,7 +82,7 @@ class Budget:
             self.cost[key] = (max(512, mem), max(16, tasks))
         s = reply["sample"]
         if (s["temp"] >= 79 or s["memory"] < RESERVE+1024
-                or reply["mib"] > 8192 or reply["tasks"] > 300):
+                or reply["mib"] > single.HEAVY_MIB or reply["tasks"] > 300):
             self.width = max(1, n//2)
             self.cooling = s["temp"] >= 79
         elif s["temp"] <= 76:
@@ -120,8 +120,10 @@ class AutoPolicy:
 
 def candidates(conn, allowed, selected=None):
     # The pre-existing global queue quota bounds this query. No speculative claim.
-    keys = [r[0] for r in conn.execute("SELECT p.precheck_id,p.artifact_hash,p.actor_id"+single.PENDING,
-                                       (single.ADVISORY_OPT_IN,)) if (r[2],r[1]) in allowed]
+    rows = conn.execute("SELECT p.precheck_id,p.artifact_hash,p.actor_id,p.artifact_id"+single.PENDING,
+                        (single.ADVISORY_OPT_IN,)).fetchall()
+    held = single.DispatchLog.exclusions(conn,rows)
+    keys = [r[0] for r in rows if (r[2],r[1]) in allowed and not held(r[2],r[3])]
     if (not keys or conn.execute("SELECT 1 FROM lean_prechecks WHERE state='RUNNING' "
                                  "AND diagnostics_json=?", (single.ADVISORY_RUNNING,)).fetchone()
             or conn.execute("SELECT 1 "+single.exclusive_resources.ACTIVE+" LIMIT 1").fetchone()):
@@ -186,6 +188,13 @@ def lock_batch(db, allowed, selected, stop, *, local=False):
         selected[:] = [row for row in selected if row in remaining]
         if not selected:
             return None
+        if not local:
+            unique = {}
+            for row in selected:
+                unique.setdefault((row["actor_id"],row["artifact_id"]),row)
+            if single.DispatchLog.paired(db):
+                selected[:] = unique.values()
+                single.DispatchLog.legacy_claim(conn,unique)
         start = time.time()
         for row in selected:
             conn.execute("UPDATE lean_prechecks SET state=?,started_at=?,diagnostics_json=? "
@@ -341,7 +350,7 @@ class Pool:
         n = self.budget.select(hashes,info)
         if n == 0:
             mib,tasks = self.budget.cost.get(hashes[0], (4096,128))
-            if (mib > 8192 or tasks > 300 or
+            if (mib > single.HEAVY_MIB or tasks > 300 or
                     (info["slots"] and mib > info["sample"]["memory"] - RESERVE) or
                     (info["slots"] == 1 and (mib > 4096 or tasks > 128))):
                 lock_batch(self.db,approved,rows[:1],self.stop,local=True)
@@ -501,15 +510,28 @@ def main():
     args = parser.parse_args()
     policy = args.auto_policy or args.approved
     def load_policy():
-        return AutoPolicy(policy) if args.auto_policy else grants(policy)
+        if not args.auto_policy:
+            return grants(policy)
+        snapshot = AutoPolicy(policy)
+        if snapshot.boot is not None:
+            raise ValueError("Use the separate authenticated pilot for private work")
+        return snapshot
     folder = args.status_dir.resolve(strict=True)
     if not folder.is_dir() or (folder/"trial-status.json").resolve() in {
             p.resolve() for p in [args.db,args.profile,policy,args.drain_file]}:
         parser.error("Use a separate local status directory")
     def send(message, *, confirm=None):
         return client.exchange(args.profile, message, advisory=True, confirm=confirm)
-    return Pool(single.QueueDB(args.db),load_policy,
-                send,args.drain_file.exists,folder).run()
+    db = single.QueueDB(args.db)
+    run = Pool(db,load_policy,send,args.drain_file.exists,folder).run
+    if args.auto_policy and (single.DispatchLog.operator_dir(args.db)/"inline.json").is_file():
+        sys.path.insert(0,str(Path(__file__).resolve().parent))
+        try:
+            from dual_intake import run_with_inline
+        finally:
+            sys.path.pop(0)
+        return run_with_inline(db,args.profile,args.drain_file.exists,run)
+    return run()
 
 
 if __name__=="__main__":

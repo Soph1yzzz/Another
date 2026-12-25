@@ -18,9 +18,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "src"))
 import node_client
-from node_precheck import MAX_BYTES, MAX_TIME, PROFILE
+from node_precheck import HEAVY_MIB, MAX_BYTES, MAX_TIME, PROFILE
 from math_hub import exclusive_resources
 from math_hub.db import HubDatabase
+from math_hub.draft_ledger import DispatchLog
 from math_hub.prechecks import ADVISORY_OPT_IN, ADVISORY_RUNNING
 from math_hub.verifier import _prepare_lean
 sys.path[:2] = []
@@ -77,7 +78,12 @@ PENDING = """
 
 def candidate(conn, allowed):
     # Read only identifiers until an operator-approved digest matches.
-    for row in conn.execute("SELECT p.precheck_id,p.artifact_hash,p.actor_id" + PENDING, (ADVISORY_OPT_IN,)):
+    rows = conn.execute("SELECT p.precheck_id,p.artifact_hash,p.actor_id,p.artifact_id" + PENDING,
+                        (ADVISORY_OPT_IN,)).fetchall()
+    held = DispatchLog.exclusions(conn, rows)
+    for row in rows:
+        if held(row["actor_id"],row["artifact_id"]):
+            continue
         if (row["actor_id"], row["artifact_hash"]) not in allowed:
             continue
         if (conn.execute("SELECT 1 FROM lean_prechecks WHERE state='RUNNING' "
@@ -98,6 +104,7 @@ def reserve(db, row, allowed, stopping, ready):
             conn.execute("UPDATE lean_prechecks SET diagnostics_json=? WHERE precheck_id=?",
                          (json.dumps({"local_only": True}), uid))
             return None
+        DispatchLog.legacy_claim(conn,[(row["actor_id"],row["artifact_id"])])
         started = time.time()
         conn.execute("UPDATE lean_prechecks SET state='RUNNING',started_at=?,diagnostics_json=? "
                      "WHERE precheck_id=?", (started, ADVISORY_RUNNING, uid))

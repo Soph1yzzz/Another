@@ -90,10 +90,10 @@ def test_private_same_connection(pool, monkeypatch, fault):
     class Capture(io.BytesIO):
         def close(self):
             pass
-    header = json.dumps({"accept":BOOT if fault != "wrong_boot" else "stale"}).encode()+b"\n"
+    header = json.dumps({"accept":BOOT if fault != "wrong_boot" else "stale","isolated":True}).encode()+b"\n"
     proc = SimpleNamespace(stdin=Capture(), stdout=io.BytesIO(header if fault != "no_ack" else b""))
     job = pool.job(dict(content=BODY,artifact_hash=DIGEST),int(time.time())+70)
-    msg = dict(batch=pool.PROFILE,private_boot=BOOT,jobs=[job],throttle=0)
+    msg = dict(batch=pool.PROFILE,private_boot=BOOT,jobs=[job],throttle=0,isolated=True)
     def send():
         pool.client.send_packet(proc,msg,lambda:fault!="revoked")
     if fault == "ok":
@@ -102,7 +102,7 @@ def test_private_same_connection(pool, monkeypatch, fault):
         with pytest.raises(ValueError):
             send()
     lines = proc.stdin.getvalue().splitlines()
-    assert json.loads(lines[0]) == {"begin":BOOT,"hashes":[DIGEST]}
+    assert json.loads(lines[0]) == {"begin":BOOT,"hashes":[DIGEST],"isolated":True}
     assert len(lines) == (2 if fault in ("ok","revoked") else 1)
     if fault == "revoked":
         assert json.loads(lines[1]) == {"cancel":True}
@@ -118,7 +118,8 @@ def test_private_receive(pool, monkeypatch, fault):
     import node_capacity as cap
     job = pool.job(dict(content=BODY,artifact_hash=DIGEST),int(time.time())+70)
     payload = dict(batch=pool.PROFILE,jobs=[job],throttle=0)
-    header = dict(begin=BOOT, hashes=[DIGEST if fault!="changed" else "a"*64])
+    monkeypatch.setattr(cap,"check_isolated",lambda b:None)
+    header = dict(isolated=True, begin=BOOT, hashes=[DIGEST if fault!="changed" else "a"*64])
     stream = io.BytesIO((json.dumps(header)+"\n"+json.dumps(payload)+"\n").encode())
     monkeypatch.setattr(sys,"stdin",types.SimpleNamespace(buffer=stream))
     monkeypatch.setattr(cap.signal,"alarm",lambda _:None,raising=False)
