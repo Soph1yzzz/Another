@@ -512,6 +512,9 @@ _v4_properties["get_research_identity"]["next_receipt_key"]={
     "description":"Read historical committed Next outcome for this exact key and authenticated researcher only. Optional. Never assigns work.",
 }
 _v4_properties["request_verification"]["after_attempt_id"]=S
+_v4_properties["request_lean_precheck"]["advisory_ok"]={
+    "type":"boolean",
+    "description":"Optional. Allow an operator-approved standalone draft to be compiled on the auxiliary node. ADVISORY is a compiler hint only, without target or axiom checks. Omit for a local target check. No exclusive resources."}
 for _name in ("request_verification","request_lean_precheck"):
     _v4_properties[_name].update(
         resource_mode={"type":"string","enum":["exclusive"],"description":"Optional bounded exclusive stage request; server admits resources and never guarantees success."},

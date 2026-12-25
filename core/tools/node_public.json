@@ -1,0 +1,6 @@
+[
+  "example : (2 : Nat) + 3 = 5 := by rfl\n",
+  "example (xs ys : List Nat) : (xs ++ ys).reverse = ys.reverse ++ xs.reverse := by simp\nexample (xs : List Nat) : xs.reverse.reverse = xs := by simp\n",
+  "example (a b c : Nat) (h : a + 7 ≤ b) (g : b < c) : a + 8 ≤ c := by omega\nexample (a b : Nat) (h : 2*a ≤ 2*b + 1) : a ≤ b := by omega\n",
+  "example (p q : Prop) : (p ∧ q) ↔ (q ∧ p) := by\n  constructor\n  · exact fun h => ⟨h.2, h.1⟩\n  · exact fun h => ⟨h.2, h.1⟩\n"
+]

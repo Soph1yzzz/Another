@@ -104,8 +104,8 @@ def test_skewed_unretrievable_target(hub,monkeypatch):
     monkeypatch.setenv("MATH_HUB_TEAM_MODE","1")
     assert assign(hub,0) and assign(hub,2)
     original=s._tasks
-    def tasks(svc,c,roster,cache=None):
-        for i,(t,eligible) in enumerate(original(svc,c,roster,cache)):
+    def tasks(svc,c,roster,cache=None,**options):
+        for i,(t,eligible) in enumerate(original(svc,c,roster,cache,**options)):
             yield t, (eligible if i<2 else ({IDS[1]} if i==2 else {IDS[4]}))
     monkeypatch.setattr(s,"_tasks",tasks)
     # The only Neon-eligible unoccupied target cannot be retrieved.

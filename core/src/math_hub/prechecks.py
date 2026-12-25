@@ -11,10 +11,18 @@ from .memory_budget import (
 )
 
 
+ADVISORY_OPT_IN = '{"advisory_ok":true}'
+ADVISORY_RUNNING = '{"advisory_running":true}'
+ADVISORY_MAX_BYTES = 256 * 1024
+
+
 def request_lean_precheck(svc, *, actor_id, session_id, artifact_id, target_declaration, formal_statement,
-                          resource_mode=None, requested_memory_mb=None, resource_reason=None):
+                          resource_mode=None, requested_memory_mb=None, resource_reason=None,
+                          advisory_ok=False):
     from .verifier import DECL_NAME_RE
     resource=exclusive_resources.parse(resource_mode,requested_memory_mb,resource_reason)
+    if type(advisory_ok) is not bool or (advisory_ok and resource):
+        raise ValueError("Advisory checks cannot request exclusive resources")
     if not isinstance(artifact_id,str) or not artifact_id:
         raise ValueError("Precheck requires own bounded immutable artifact")
     if not isinstance(target_declaration,str) or not DECL_NAME_RE.fullmatch(target_declaration):
@@ -24,7 +32,7 @@ def request_lean_precheck(svc, *, actor_id, session_id, artifact_id, target_decl
     with svc.db.write_tx() as conn:
         return _enqueue(conn, actor_id=actor_id, artifact_id=artifact_id,
                         target_declaration=target_declaration, formal_statement=formal_statement,
-                        resource=resource)
+                        resource=resource, advisory_ok=advisory_ok)
 
 
 # Preserve the existing same-input manual retry policy for these specific
@@ -47,13 +55,20 @@ def _retryable_previous_precheck(row):
             and diagnostics.get("resource_kind") in _RESOURCE_TIMEOUT_KINDS)
 
 
-def _enqueue(conn, *, actor_id, artifact_id, target_declaration, formal_statement, resource):
-    a=conn.execute("SELECT actor_id,content_hash,length(CAST(content AS BLOB)) AS size FROM artifacts WHERE artifact_id=?",(artifact_id,)).fetchone()
+def _enqueue(conn, *, actor_id, artifact_id, target_declaration, formal_statement, resource, advisory_ok=False):
+    a=conn.execute("SELECT actor_id,content_hash,kind,claim_id,length(CAST(content AS BLOB)) AS size FROM artifacts WHERE artifact_id=?",(artifact_id,)).fetchone()
     if not a or a["actor_id"]!=actor_id or a["size"]>2*1024*1024:
         raise ValueError("Precheck requires own bounded immutable artifact")
+    if a["kind"] != "lean_proof" or a["claim_id"] is not None or a["size"] > ADVISORY_MAX_BYTES:
+        advisory_ok = False
+    consent = ADVISORY_OPT_IN if advisory_ok else None
     row=conn.execute("SELECT precheck_id,state,diagnostics_json FROM lean_prechecks WHERE actor_id=? AND artifact_id=? AND target_declaration=? AND formal_statement=?",
                      (actor_id,artifact_id,target_declaration,formal_statement)).fetchone()
-    if row and not _retryable_previous_precheck(row):
+    # An advisory compile never satisfies a subsequent request for a local target check.
+    upgrade = row and not advisory_ok and row["state"] == "ADVISORY"
+    if row and not upgrade and not _retryable_previous_precheck(row):
+        if not advisory_ok and row["state"] in ("QUEUED","RUNNING") and row["diagnostics_json"] in (ADVISORY_OPT_IN, ADVISORY_RUNNING):
+            raise ValueError("Advisory request pending; read its outcome first")
         exclusive_resources.match(conn,"precheck",row["precheck_id"],actor_id,resource)
         return {"precheck_id":row["precheck_id"],"state":row["state"],**({"resource_request":resource} if resource else {})}
     if conn.execute("SELECT count(*) FROM lean_prechecks WHERE actor_id=? AND state IN ('QUEUED','RUNNING')",(actor_id,)).fetchone()[0]>=2:
@@ -62,14 +77,14 @@ def _enqueue(conn, *, actor_id, artifact_id, target_declaration, formal_statemen
         raise ValueError("Global precheck quota exceeded")
     if row:
         conn.execute("DELETE FROM lean_precheck_retry_state WHERE precheck_id=?",(row["precheck_id"],))
-        conn.execute("UPDATE lean_prechecks SET state='QUEUED',created_at=?,started_at=NULL,finished_at=NULL,diagnostics_json=NULL WHERE precheck_id=?",
-                     (time.time(),row["precheck_id"]))
+        conn.execute("UPDATE lean_prechecks SET state='QUEUED',created_at=?,started_at=NULL,finished_at=NULL,diagnostics_json=? WHERE precheck_id=?",
+                     (time.time(),consent,row["precheck_id"]))
         conn.execute("DELETE FROM exclusive_resource_requests WHERE precheck_id=?",(row["precheck_id"],))
         exclusive_resources.attach(conn,"precheck",row["precheck_id"],actor_id,resource)
         return {"precheck_id":row["precheck_id"],"state":"QUEUED",**({"resource_request":resource} if resource else {})}
     uid="precheck_"+uuid.uuid4().hex
-    conn.execute("INSERT INTO lean_prechecks VALUES (?,?,?,?,?,?,'QUEUED',?,NULL,NULL,NULL)",
-                 (uid,actor_id,artifact_id,a["content_hash"],target_declaration,formal_statement,time.time()))
+    conn.execute("INSERT INTO lean_prechecks VALUES (?,?,?,?,?,?,'QUEUED',?,NULL,NULL,?)",
+                 (uid,actor_id,artifact_id,a["content_hash"],target_declaration,formal_statement,time.time(),consent))
     exclusive_resources.attach(conn,"precheck",uid,actor_id,resource)
     return {"precheck_id":uid,"state":"QUEUED",**({"resource_request":resource} if resource else {})}
 
@@ -101,8 +116,9 @@ def process_next(db, runner=None, *, resource_filter=None, stop_requested=None, 
         # A crashed precheck never becomes evidence and cannot stick forever.
         conn.execute("UPDATE lean_prechecks SET state='INTERRUPTED',finished_at=? WHERE state='RUNNING' AND (started_at IS NULL OR started_at<?)",(now,now-600))
         conn.execute("DELETE FROM lean_precheck_retry_state WHERE EXISTS (SELECT 1 FROM lean_prechecks p WHERE p.precheck_id=lean_precheck_retry_state.precheck_id AND p.state NOT IN ('QUEUED','RUNNING'))")
-        # One diagnostic at a time. Production only dispatches via serial worker.
-        if conn.execute("SELECT 1 FROM lean_prechecks WHERE state='RUNNING'").fetchone():
+        # One local slot. Remote diagnostics count toward quotas and exclusive admission.
+        if conn.execute("SELECT 1 FROM lean_prechecks WHERE state='RUNNING' "
+                        "AND diagnostics_json IS NOT ?", (ADVISORY_RUNNING,)).fetchone():
             return None
         from .verifier import _install_tier_hint
         _install_tier_hint(conn)
@@ -127,7 +143,9 @@ def process_next(db, runner=None, *, resource_filter=None, stop_requested=None, 
             return None
         if stop_requested is not None and stop_requested(): return None
         started=now
-        conn.execute("UPDATE lean_prechecks SET state='RUNNING',started_at=? WHERE precheck_id=?",(started,row["precheck_id"]))
+        conn.execute("UPDATE lean_prechecks SET state='RUNNING',started_at=?,"
+                     "diagnostics_json=CASE WHEN diagnostics_json=? THEN NULL ELSE diagnostics_json END "
+                     "WHERE precheck_id=?",(started,ADVISORY_OPT_IN,row["precheck_id"]))
     from .queue_observe import selected
     selected(db,"precheck",row["precheck_id"],resource_filter)
     retry=None
