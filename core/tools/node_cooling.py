@@ -33,6 +33,9 @@ def restrict(path):
                    check=True,timeout=3)
 
 
+# Require a continuous run of good feedback before publishing a lease.
+# Once published, even a single below-limit reading aborts the cycle.
+STABLE_SECONDS = 2.0
 GRACE = 6.0
 RAMP_LIMIT = 30.0
 
@@ -66,6 +69,7 @@ def check(temp, count, pair, *, full):
             hw.SWITCH.read_text().strip()!="Y"):
         raise RuntimeError("Unsafe power or thermal state")
     ready=True
+    feedback=[]
     for target,rpm,high,low in pair:
         speed=hw.read(rpm)
         requested=hw.read(target)
@@ -73,9 +77,10 @@ def check(temp, count, pair, *, full):
             raise RuntimeError(f"Invalid fan feedback: target={requested}, rpm={speed}, max={high}")
         # SMC reads may still reflect the previous target during acceleration.
         # No active lease exists until both feedback channels have converged.
+        feedback.append((requested,speed,high))
         ready &= requested==high and speed>=.94*high
     if full and not ready:
-        raise RuntimeError("Cooling fell below limit")
+        raise RuntimeError(f"Cooling fell below limit (target,rpm,max): {feedback}")
     return ready
 
 
@@ -127,12 +132,18 @@ def cycle(demand, count):
             target.write_text(str(high))
         start=last=time.monotonic()
         full=False
+        stable_since=None
         while True:
             notify("WATCHDOG=1")
             now=time.monotonic()
             if not full and now-start>RAMP_LIMIT:
                 raise RuntimeError("Fan ramp timeout")
-            if check(temp,count,pair,full=full):
+            ready = check(temp,count,pair,full=full)
+            if not ready:
+                stable_since=None
+            elif stable_since is None:
+                stable_since=time.monotonic()
+            if ready and (full or now-stable_since>=STABLE_SECONDS):
                 if not full:
                     with ACTIVE.open("x") as f:
                         f.write(str(count))
