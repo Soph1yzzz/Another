@@ -422,6 +422,11 @@ def managed(data,lean,libraries,permit,allowed):
         qualified(initial)
         if not guard.safe(initial,initial):
             raise guard.SafetyHold
+        # The local boot, counter and sensors passed. A stale client sample
+        # alone must not spend the shared permit or start a cooling cycle.
+        # A real change after this gate still trips the launch-time check.
+        if "jobs" in data and data["throttle"] != initial["throttle"]:
+            return {"busy":True}
     with node_demand.hold(2 if "probe" in data else 1) as ready:
         if not ready:
             if "probe" in data:

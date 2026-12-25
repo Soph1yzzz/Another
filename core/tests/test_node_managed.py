@@ -75,3 +75,34 @@ def test_requires_live_full_cooling_at_launch(managed,monkeypatch):
     with pytest.raises(cap.guard.SafetyHold):
         cap._serve({"throttle":0},None,None,None,set())
     assert events==["permit","checked"]
+
+
+@pytest.mark.parametrize("local_fault", [False, True])
+def test_client_mismatch_preserves_only_healthy_permit(managed, monkeypatch, local_fault):
+    import base64
+    import time
+    from test_node_precheck import BODY
+
+    cap, _, events = managed
+    request = dict(job="a"*32, sha256=DIGEST, expires=int(time.time())+70,
+                   profile=cap.single.PROFILE)
+    packet = dict(request=request, source=base64.b64encode(BODY.encode()).decode())
+    data = dict(batch=cap.PROFILE, jobs=[dict(attempt=1,packet=packet)], throttle=9)
+
+    @contextmanager
+    def lease(_):
+        events.append("locked")
+        yield
+        events.append("released")
+
+    monkeypatch.setattr(cap.guard, "_permit", lease)
+    if local_fault:
+        def reject(_):
+            raise cap.guard.SafetyHold
+        monkeypatch.setattr(cap, "qualified", reject)
+        with pytest.raises(cap.guard.SafetyHold):
+            cap.managed(data, None, None, None, {DIGEST})
+        assert events == ["locked"]
+    else:
+        assert cap.managed(data, None, None, None, {DIGEST}) == {"busy":True}
+        assert events == ["locked", "checked", "released"]
