@@ -505,8 +505,17 @@ _v4_properties["get_research_identity"]["check_dependencies"]={
     "description":"Read-only dependency preflight. No claim created. Revalidated at submission."}
 _v4_properties["get_research_identity"]["write_receipt_key"]={
     "type":["string","null"],"minLength":1,"maxLength":128,
-    "description":"Read your committed commit_result or propose_claim receipt by original key. UNKNOWN is inconclusive. Never retry automatically.",
+    "description":"Read your committed commit_result or propose_claim receipt by original key. UNKNOWN is inconclusive. No blind retry. Only recover_write with the preserved original request can resolve it.",
 }
+for _name in ("propose_claim", "commit_result", "begin_artifact_upload"):
+    _original = {"worker_id": S, "operation": {"type":"string","enum":[_name]},
+                 "idempotency_key": {"type":"string","minLength":1,"maxLength":128}}
+    if _name == "begin_artifact_upload":
+        _original["sent_at_unix"] = {"type":"integer","description":"Original send time in Unix seconds, within 24 hours."}
+    _v4_properties[_name]["recover_write"] = {
+        "type":"object", "additionalProperties":False, "properties":_original, "required":list(_original),
+        "description":"Only after an uncertain write. Use your exact saved arguments and original key. Copy the original identity, operation and key here. Resolves once under the writer lock. On conflict or further uncertainty keep the draft and stop.",
+    }
 _v4_properties["get_research_identity"]["next_receipt_key"]={
     "type":["string","null"],"pattern":"^[a-f0-9]{64}$",
     "description":"Read historical committed Next outcome for this exact key and authenticated researcher only. Optional. Never assigns work.",

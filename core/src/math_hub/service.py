@@ -410,12 +410,13 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
         parent_claim_id: str | None = None,
         math_result_kind: str = MathResultKind.UNDECIDED.value,
         idempotency_key: str | None = None,
+        _recover: bool = False,
     ) -> dict[str, Any]:
         # Validate enum
         MathResultKind(math_result_kind)
         # Compute the historical fingerprint before introducing local variables.
         request_hash = sha256_text(canonical_json({k: v for k, v in locals().items()
-                                                   if k not in {"self", "conn", "idempotency_key", "session_id"}}))
+                                                   if k not in {"self", "conn", "idempotency_key", "session_id", "_recover"}}))
         prepared = []
         def prepare(conn):
             # Replays must not depend on the current dependency graph.
@@ -439,8 +440,13 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
               if dependencies else self.db.write_tx())
         with tx as conn:
             cached = self._check_idempotency(conn, idempotency_key, "propose_claim", actor_id, request_hash)
+            if _recover:
+                from .uploads import check_recovery_key
+                check_recovery_key(conn, actor_id, idempotency_key)
+                if cached is None and any("@" not in ref for ref in dependencies or []):
+                    raise ConflictError("Recovery cannot select a new revision for an unpinned dependency")
             if cached is not None:
-                return cached
+                return dict(cached, recovery_status="EXISTING") if _recover else cached
             prob = conn.execute(
                 "SELECT problem_id, progress_status FROM problems WHERE problem_id = ?",
                 (problem_id,),
@@ -556,7 +562,7 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
                 "session_id": session_id,
             }
             self._save_idempotency(conn, idempotency_key, "propose_claim", actor_id, resp, request_hash)
-            return resp
+            return dict(resp, recovery_status="CREATED") if _recover else resp
 
     def update_claim(
         self,
@@ -977,19 +983,23 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
         upload_id: str | None = None,
         trial_ref: dict | None = None,
         composition_check: dict | None = None,
+        _recover: bool = False,
     ) -> dict[str, Any]:
         """Commit an immutable artifact. Rejects expired leases and never sets FORMAL_VERIFIED."""
         if not math.isfinite(budget_spent) or budget_spent < 0:
             raise ValueError("Invalid budget_spent")
         if lease_id is None and (fencing_token is not None or budget_spent):
             raise LeaseError("Budget consumption requires a lease")
-        request_hash = sha256_text(canonical_json({k: v for k, v in locals().items() if k not in {"self", "conn", "idempotency_key", "session_id"} and not (k in {"attachments","upload_id","trial_ref","composition_check"} and v is None)}))
+        request_hash = sha256_text(canonical_json({k: v for k, v in locals().items() if k not in {"self", "conn", "idempotency_key", "session_id", "_recover"} and not (k in {"attachments","upload_id","trial_ref","composition_check"} and v is None)}))
         from .auto_lean import canonical_kind
         kind = canonical_kind(kind)
         with composition_preflight(self,locals()) as prepared, self.db.write_tx() as conn:
             cached = self._check_idempotency(conn, idempotency_key, "commit_result", actor_id, request_hash)
+            if _recover:
+                from .uploads import check_recovery_key
+                check_recovery_key(conn, actor_id, idempotency_key)
             if cached is not None:
-                return cached
+                return dict(cached, recovery_status="EXISTING") if _recover else cached
             from . import attachments as evidence_files
             from . import uploads
             if upload_id is not None:
@@ -1149,7 +1159,7 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
             self._save_idempotency(conn, idempotency_key, "commit_result", actor_id, resp, request_hash)
             if upload_id is not None:
                 uploads.consume(conn,upload_id,artifact_id)
-            return resp
+            return dict(resp, recovery_status="CREATED") if _recover else resp
 
     def _dependency_snapshot(self, conn, claim_id: str | None, problem_id: str, *, budget=None, proposed=None, revision_cache=None, stats=None) -> dict[str, Any]:
         # Bound path length independently of traversal order or memo hits.

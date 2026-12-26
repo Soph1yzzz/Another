@@ -201,7 +201,7 @@ def _write_receipt(svc, worker, raw_key):
             "WHERE actor_id=? AND idempotency_key=? AND operation IN ('commit_result','propose_claim')",
             (worker, scoped)).fetchone()
     if row is None:
-        return {"status":"UNKNOWN", "instruction":"No matching receipt visible. Keep the draft and key. Do not infer termination or retry."}
+        return {"status":"UNKNOWN", "instruction":"No matching receipt visible. Keep the draft and key. Do not infer termination or retry blindly. Only the original worker with the exact saved request may use recover_write."}
     result = json.loads(row["response_json"])["result"]
     fields = ("artifact_id", "problem_id", "claim_id", "version", "claim_version", "content_hash")
     return {"status":"COMMITTED", "operation":row["operation"], "created_at":row["created_at"],
@@ -309,10 +309,10 @@ def _dispatch_tool(svc: ResearchHubService, name: str, args: dict[str, Any], *, 
             result["recovery_instruction"]="This is transport identity, not an existing researcher. For an existing researcher, stop and restore the private worker_handle from the local operator; do not join again. Verify worker_id exactly after restoration."
         return result
     # Reject spoofing rather than accepting caller-provided provenance.
-    for key in ("actor_id", "reviewer_actor_id"):
-        if key in args and args[key] != actor_id:
+    for field in ("actor_id", "reviewer_actor_id"):
+        if field in args and args[field] != actor_id:
             raise PermissionBoundaryError("Caller cannot select another actor")
-        args.pop(key, None)
+        args.pop(field, None)
     if "session_id" in args and args["session_id"] != session_id:
         raise PermissionBoundaryError("Caller cannot select another session")
     args.pop("session_id", None)
@@ -320,6 +320,20 @@ def _dispatch_tool(svc: ResearchHubService, name: str, args: dict[str, Any], *, 
     if schema is None: raise KeyError("Unknown or unavailable tool")
     if set(args)-set(schema["properties"]):
         raise TypeError("Unexpected tool arguments: "+", ".join(sorted(set(args)-set(schema["properties"]))))
+    if "recover_write" in args:
+        # Match the saved envelope against the authenticated worker and raw key.
+        original = args.pop("recover_write")
+        expected = {"worker_id": actor_id, "operation": name, "idempotency_key": key}
+        if name == "begin_artifact_upload":
+            sent = original.get("sent_at_unix") if isinstance(original, dict) else None
+            if type(sent) is not int:
+                raise ValueError("Original upload send time required")
+            expected["sent_at_unix"] = sent
+            args["_recover_sent_at"] = sent
+        else:
+            args["_recover"] = True
+        if handle is None or not key or original != expected:
+            raise PermissionBoundaryError("Recovery requires the original worker, operation and key")
     if name in WRITES:
         args["reviewer_actor_id" if name == "record_review" else "actor_id"] = actor_id
         args["session_id"] = session_id

@@ -4,7 +4,7 @@ import re
 import time
 import uuid
 
-from .models import NotFoundError
+from .models import ConflictError, NotFoundError
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_CHUNK = 24 * 1024
@@ -27,7 +27,24 @@ def _status(row):
             "artifact_id": row["artifact_id"], "max_chunk_bytes": MAX_CHUNK}
 
 
-def begin_artifact_upload(svc, *, actor_id, session_id, problem_id, idempotency_key, expected_bytes=None, expected_sha256=None):
+def check_recovery_key(conn, actor_id, key, *, upload=False):
+    # Before recovery, rule out reuse across the two historical key stores.
+    # A retired upload key can also have a newer live incarnation.
+    if not key:
+        raise ConflictError("Missing original recovery key")
+    if upload and conn.execute("SELECT 1 FROM idempotency_keys WHERE idempotency_key=?", (key,)).fetchone():
+        raise ConflictError("Recovery key already used for another operation")
+    if not upload and conn.execute("SELECT 1 FROM artifact_uploads WHERE actor_id=? AND idempotency_key=?",
+                                   (actor_id, key)).fetchone():
+        raise ConflictError("Recovery key already used for an upload")
+    if conn.execute("""SELECT 1 FROM artifact_uploads WHERE actor_id=? AND idempotency_key GLOB 'expired:*'
+                    AND idempotency_key='expired:'||upload_id||hex(zeroblob(48))||':'||?""",
+                    (actor_id, key)).fetchone():
+        raise ConflictError("Expired upload key cannot be recovered")
+
+
+def begin_artifact_upload(svc, *, actor_id, session_id, problem_id, idempotency_key, expected_bytes=None, expected_sha256=None,
+                          _recover_sent_at=None):
     open_mode=expected_bytes is None and expected_sha256 is None
     if open_mode:
         expected_bytes,expected_sha256=0,""
@@ -41,21 +58,28 @@ def begin_artifact_upload(svc, *, actor_id, session_id, problem_id, idempotency_
         raise ValueError("Invalid idempotency key")
     with svc.db.write_tx() as conn:
         now = time.time()
-        # Expiry never makes another author's data part of this write.
-        # Keep expired data and its original key for operator recovery.
-        # The prefix includes the unique upload ID and exceeds the client key limit.
-        conn.execute("""UPDATE artifact_uploads
-                     SET idempotency_key='expired:'||upload_id||hex(zeroblob(48))||':'||idempotency_key
-                     WHERE actor_id=? AND idempotency_key=? AND expires_at<=?""",
-                     (actor_id,idempotency_key,now))
+        recovering = _recover_sent_at is not None
+        if recovering:
+            if type(_recover_sent_at) is not int or not now - TTL < _recover_sent_at <= now:
+                raise ConflictError("Upload recovery requires the original send time within 24 hours")
+            check_recovery_key(conn, actor_id, idempotency_key, upload=True)
+        else:
+            # Keep expired data and its original key for operator recovery.
+            conn.execute("""UPDATE artifact_uploads
+                         SET idempotency_key='expired:'||upload_id||hex(zeroblob(48))||':'||idempotency_key
+                         WHERE actor_id=? AND idempotency_key=? AND expires_at<=?""",
+                         (actor_id,idempotency_key,now))
         if not conn.execute("SELECT 1 FROM problems WHERE problem_id=?", (problem_id,)).fetchone():
             raise NotFoundError(f"Problem not found: {problem_id}")
         prior = conn.execute("SELECT * FROM artifact_uploads WHERE actor_id=? AND idempotency_key=?",
                              (actor_id,idempotency_key)).fetchone()
         if prior:
-            if prior["problem_id"]!=problem_id or (not open_mode and (prior["expected_bytes"],prior["expected_sha256"])!=(expected_bytes,expected_sha256)):
+            if recovering and prior["expires_at"] <= now:
+                raise ConflictError("Expired upload cannot be recovered")
+            same_limits = (prior["expected_bytes"], prior["expected_sha256"]) == (expected_bytes, expected_sha256)
+            if prior["problem_id"] != problem_id or ((recovering or not open_mode) and not same_limits):
                 raise ValueError("Upload idempotency conflict")
-            return _status(prior)
+            return dict(_status(prior), recovery_status="EXISTING") if recovering else _status(prior)
         if conn.execute("SELECT count(*) FROM artifact_uploads WHERE actor_id=? AND artifact_id IS NULL AND expires_at>?",(actor_id,now)).fetchone()[0] >= 8:
             raise ValueError("Actor upload quota exceeded")
         if conn.execute("SELECT count(*) FROM artifact_uploads WHERE artifact_id IS NULL AND expires_at>?",(now,)).fetchone()[0] >= 64:
@@ -63,7 +87,8 @@ def begin_artifact_upload(svc, *, actor_id, session_id, problem_id, idempotency_
         uid = "upload_" + uuid.uuid4().hex
         conn.execute("INSERT INTO artifact_uploads VALUES (?,?,?,?,?,?,?,?,NULL)",
                      (uid,actor_id,problem_id,idempotency_key,expected_bytes,expected_sha256,b"",time.time()+TTL))
-        return _status(_row(conn,uid,actor_id))
+        result = _status(_row(conn,uid,actor_id))
+        return dict(result, recovery_status="CREATED") if recovering else result
 
 
 def append_artifact_chunk(svc, *, actor_id, session_id, upload_id, offset, content):
