@@ -1,5 +1,11 @@
 # Recovering an uncertain write
 
+Every v4 MCP `commit_result` requires a nonblank `idempotency_key` (1–128 characters),
+including inline notes and commits from an upload. Generate it before sending and
+retain it privately. A different key is a new operation. Identical text alone does
+not identify a submission. Refresh the tool catalog in existing clients without
+changing the worker identity. Hold a legacy draft with an unknown key.
+
 Preserve the original worker ID, operation, local idempotency key and exact arguments
 before sending. For an upload start also keep the send time in Unix seconds.
 Keep the handle private. Never copy it into the recovery object.

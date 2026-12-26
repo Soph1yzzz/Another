@@ -334,6 +334,9 @@ def _dispatch_tool(svc: ResearchHubService, name: str, args: dict[str, Any], *, 
             args["_recover"] = True
         if handle is None or not key or original != expected:
             raise PermissionBoundaryError("Recovery requires the original worker, operation and key")
+    # Validate the original key, not the worker-scoped hash passed to the service.
+    if migrated and name == "commit_result" and (key is None or not key.strip()):
+        raise ValueError("commit_result requires a nonblank idempotency_key")
     if name in WRITES:
         args["reviewer_actor_id" if name == "record_review" else "actor_id"] = actor_id
         args["session_id"] = session_id

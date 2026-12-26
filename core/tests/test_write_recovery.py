@@ -68,6 +68,33 @@ def test_one_effect_even_when_original_arrives_late(live, op, body, table, field
         assert work(2, "get_research_identity", write_receipt_key=key)["write_receipt"]["status"] == "UNKNOWN"
 
 
+@pytest.mark.parametrize("worker", [0, 1], ids=["gpt", "neon"])
+def test_commit_requires_a_saved_key_before_writing(live, worker, monkeypatch):
+    svc, ids, work, pid = live
+    op = "commit_result"
+    body = dict(problem_id=pid, kind="note", title="test", content="same text")
+    with monkeypatch.context() as m:
+        m.setattr(svc, op, lambda **kw: pytest.fail("unkeyed commit reached the service"))
+        for invalid in ({}, *({"idempotency_key": key} for key in (None, False, "", " \t\n", "\u3000", "x"*129))):
+            with pytest.raises(ValueError, match="idempotency_key"):
+                work(worker, op, **body, **invalid)
+        with pytest.raises(ValueError, match="idempotency_key"):
+            work(worker, op, **body, idempotency_key=" ", recover_write=envelope(ids[worker], op, " "))
+
+    key = "first-commit"
+    result = work(worker, op, **body, idempotency_key=key)
+    assert work(worker, op, **body, idempotency_key=key) == result
+    receipt = work(worker, "get_research_identity", write_receipt_key=key)["write_receipt"]
+    assert receipt["result"]["artifact_id"] == result["artifact_id"]
+    with pytest.raises(ConflictError):
+        work(worker, op, **dict(body, content="other"), idempotency_key=key)
+    # An independently titled note may legitimately quote the same text.
+    other = work(worker, op, **dict(body, title="another note"), idempotency_key="second-commit")
+    assert other["artifact_id"] != result["artifact_id"]
+    with svc.db.read_tx() as db:
+        assert db.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 2
+
+
 def test_envelope_is_not_authority(live):
     svc, ids, work, pid = live
     op = "commit_result"
@@ -159,7 +186,16 @@ def test_upload_expiry_and_key_reuse(live):
 def test_catalog_scope_and_legacy_rejection(h):
     _, ids, work, pid = h
     for migrated in (False, True):
-        exposed = {t["name"] for t in mcp_server.tool_catalog(migrated)
+        catalog = mcp_server.tool_catalog(migrated)
+        schema = next(t["inputSchema"] for t in catalog if t["name"] == "commit_result")
+        assert ("idempotency_key" in schema["required"]) is migrated
+        if migrated:
+            assert schema["properties"]["idempotency_key"]["pattern"] == r"\S"
+        else:
+            assert schema["properties"]["idempotency_key"] == {
+                "type": "string", "minLength": 1, "maxLength": 128,
+            }
+        exposed = {t["name"] for t in catalog
                    if "recover_write" in t["inputSchema"]["properties"]}
         assert exposed == ({row[0] for row in WRITES} if migrated else set())
     with pytest.raises(TypeError):

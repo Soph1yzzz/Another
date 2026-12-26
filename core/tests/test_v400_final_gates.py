@@ -190,7 +190,7 @@ def test_m04_commit_preflight_reauth_rejects_rotated_handle(h,monkeypatch):
         return original(*args,**kw)
     monkeypatch.setattr(comp,"verify_commit_composition",delayed)
     with ThreadPoolExecutor(1) as pool:
-        future=pool.submit(work,0,"commit_result",problem_id=p,kind="note",title="revoked",content="not committed",composition_check={"plan_digest":"0"*64,"refs":[{"claim_id":"missing","artifact_id":"missing"}]})
+        future=pool.submit(work,0,"commit_result",idempotency_key="revoked",problem_id=p,kind="note",title="revoked",content="not committed",composition_check={"plan_digest":"0"*64,"refs":[{"claim_id":"missing","artifact_id":"missing"}]})
         try:
             assert entered.wait(5)
             with wi.worker_operation(svc.db,ids[0],timeout=.25):pass

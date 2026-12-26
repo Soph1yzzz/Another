@@ -489,6 +489,12 @@ for tool in TOOLS:
 import copy
 V4_TOOLS=copy.deepcopy(TOOLS)
 _v4_properties={t["name"]:t["inputSchema"]["properties"] for t in V4_TOOLS}
+_commit_schema = next(t["inputSchema"] for t in V4_TOOLS if t["name"] == "commit_result")
+_commit_schema["required"].append("idempotency_key")
+_commit_schema["properties"]["idempotency_key"].update(
+    minLength=1, maxLength=128, pattern=r"\S",
+    description="Save a unique nonblank key before sending. Keep the original key and exact arguments if the outcome is uncertain. Never retry with a new key.",
+)
 _TRIAL_REF={"type":"object","properties":{"trial_id":S,"generation":{"type":"integer","minimum":1},"state_rev":{"type":"integer","minimum":1}},"required":["trial_id","generation","state_rev"],"additionalProperties":False}
 for _name in ("commit_result","record_strategy_outcome","submit_formalization"):
     _v4_properties[_name]["trial_ref"]=_TRIAL_REF
