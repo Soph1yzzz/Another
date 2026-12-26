@@ -233,6 +233,9 @@ def _observe_attempt(db, kind, ref, ready, started, tick, memory, result, retry)
             if count:
                 row["module_cache_" + event] = count
         for stage in stages:
+            if stage.get("stage") == "post_hash_host":
+                row["post_hash_host_mb"] = stage["host_available_mb"]
+                row["post_hash_required_mb"] = stage["required_mb"]
             if stage.get("stage")=="placement" and stage.get("reason") in ("exclusive","retry","mathlib","baseline"):
                 row["placement"]=stage["reason"]
                 row["age_ms"]=stage["age_ms"]
@@ -445,6 +448,70 @@ def _quiet_hash(backend, parallel):
     return recent_io_pressure()
 
 
+def _run_lean(cmd, *, input, timeout, guarded_mb, diagnostics):
+    """One private, bounded synchronization point before any Lean process."""
+    options = dict(text=True, encoding="utf-8", errors="replace")
+    if guarded_mb is None:
+        return subprocess.run(cmd, input=input, capture_output=True, timeout=timeout, **options)
+    from .memory_budget import windows_floor_mb
+    # Keep the profile and reservation in the same helper. No files, shell
+    # interop, polling of the DB or reuse of an earlier verification.
+    # Use binary pipes so Windows never translates LF for Linux's stdin.
+    with subprocess.Popen(cmd + ["--host-check"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        # WSL can emit diagnostics before reading even the first request byte.
+        # Give this stream a single reader from startup, including while
+        # stdin is blocked. Retain only the tail in memory.
+        error = bytearray()
+        def drain(stream):
+            with stream:
+                while chunk := stream.read(65536):
+                    error.extend(chunk)
+                    del error[:-65536]
+        reader = threading.Thread(target=drain, args=(proc.stderr,), daemon=True)
+        reader.start()
+        proc.stderr = None  # communicate() owns stdout only
+        expired = threading.Event()
+        def stop():
+            expired.set()
+            proc.kill()
+        timer = threading.Timer(timeout, stop)
+        timer.start()
+        try:
+            proc.stdin.write(input.encode("utf-8") + b"\n")
+            proc.stdin.flush()
+            first = proc.stdout.readline(4096)
+            allowed = False
+            answer = None
+            if first in (b"POST_HASH\n", b"POST_HASH\r\n"):
+                free = _settle_headroom(windows_available_mb(), guarded_mb, 1)
+                allowed = windows_admission(guarded_mb, free)
+                diagnostics.append(dict(stage="post_hash_host", host_available_mb=free,
+                                        required_mb=windows_floor_mb(guarded_mb)))
+                answer = b"RUN\n" if allowed else b"WAIT\n"
+                first = b""
+            output, _ = proc.communicate(answer)
+        except BaseException:
+            proc.kill()
+            raise
+        finally:
+            timer.cancel()
+            reader.join(timeout=2)
+            if expired.is_set():
+                raise subprocess.TimeoutExpired(cmd,timeout)
+        if reader.is_alive():
+            raise OSError("Verifier diagnostic stream did not close")
+        output = (first + output).decode("utf-8", "replace")
+        # An early guest rejection is valid. A success without the handshake
+        # or after the host refused it must never reach evidence generation.
+        if not proc.returncode and not allowed:
+            record = json.loads(output)
+            if not (isinstance(record, dict) and record.get("exit_code") == 127 and
+                    record.get("unavailable") is True and record.get("resource_kind") == "ADMISSION_WAIT"):
+                raise ValueError("Missing post-hash admission")
+        return subprocess.CompletedProcess(cmd,proc.returncode,output,error.decode("utf-8","replace"))
+
+
 def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: int = 120, formal_statement: str = "", *, modules=(), cache_namespace=None, memory_mb=4096, exclusive=False, prior_waits=0) -> LeanRunResult:
     """Compile candidate and independently check type/axioms in mandatory sandbox."""
     try:
@@ -534,9 +601,10 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
         extent = max(extent or 0,steady or 0) or None
         discard = extent is not None
     try:
-        proc = subprocess.run(cmd, input=json.dumps({"source": lean_source, "expected": expected, "checker": checker, "timeout": timeout_sec,"modules":list(modules),"cache_namespace":cache_namespace,"memory_mb":memory_mb,"max_parallel":parallel,"discard_profile_cache":discard,"observe_cost":observe,
+        proc = _run_lean(cmd, guarded_mb=memory_mb if backend=="wsl" and guarded else None, diagnostics=advice,
+            input=json.dumps({"source": lean_source, "expected": expected, "checker": checker, "timeout": timeout_sec,"modules":list(modules),"cache_namespace":cache_namespace,"memory_mb":memory_mb,"max_parallel":parallel,"discard_profile_cache":discard,"observe_cost":observe,
             "stream_retry":streaming,
-            "quiet_hash":_quiet_hash(backend, parallel),**({"advice_mb":extent} if extent else {})}), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_sec * 5 + 180)
+            "quiet_hash":_quiet_hash(backend, parallel),**({"advice_mb":extent} if extent else {})}), timeout=timeout_sec * 5 + 180)
         if proc.returncode:
             return LeanRunResult(127, "", proc.stderr or "Sandbox failure", "unavailable", unavailable=True, diagnostics=advice+[{"stage":"sandbox", "exit_code":proc.returncode}])
         record = json.loads(proc.stdout)
@@ -544,7 +612,22 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
         result = LeanRunResult(**record)
         # Separate side channel, absent from signed evidence, logs and retry decisions.
         result._profile_cost = cost
-        if backend=="wsl" and os.environ.get("MATH_HUB_WSL_CACHE_ADVICE")=="1" and not advice:
+        if result.resource_kind == "ADMISSION_WAIT" and advice and advice[-1]["stage"]=="post_hash_host":
+            # Avoid immediately rehashing another large job under unchanged
+            # pressure. Windows recovery cannot demonstrate guest recovery.
+            # Only host-only shortages allow early release of the ceiling.
+            from .io_pressure import defer_heavy
+            from .memory_budget import linux_admission
+            sample = advice[-1]
+            host_free = sample["host_available_mb"]
+            deficit = max(0, sample["required_mb"] - host_free) if host_free is not None else 0
+            guest_ok = any(s.get("stage") == "admission" and
+                           linux_admission(memory_mb, s.get("guest_available_mb"))
+                           for s in result.diagnostics)
+            floor = available + deficit if deficit and guest_ok else None
+            defer_heavy(seconds=120, memory_mb=memory_mb, minimum_mb=floor)
+        if backend=="wsl" and os.environ.get("MATH_HUB_WSL_CACHE_ADVICE")=="1" and not any(
+                item["stage"]=="wsl_cache_advice" for item in advice):
             host_after=windows_available_mb()
             if cache_pressure(4096,host_after,1):
                 # Preserve warm pages for a following serial stage under

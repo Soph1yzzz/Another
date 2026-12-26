@@ -102,16 +102,24 @@ class DispatchLog:
             except sqlite3.IntegrityError:
                 return False
 
-    def finish(self,key,state):
+    def finish(self,key,state,*,defer=None):
         if state=="unconfirmed":
             return
         with self.open() as db, db:
             # Only the trusted local runner may report busy before executing.
             sql = ("DELETE FROM deliveries WHERE id=?" if state in ("busy","not_sent") else
                    "UPDATE deliveries SET active=0 WHERE id=?")
-            db.execute(sql,(self.ident(key),))
-
-
+            changed = db.execute(sql,(self.ident(key),)).rowcount
+            if (state=="not_sent" and defer is not None and changed==1
+                    and (defer.actor, defer.artifact)==key):
+                # Atomically return only an unexpired member of the same
+                # unsent batch. The original digest and deadline never change.
+                db.execute("""UPDATE hints SET state='pending'
+                            WHERE actor=? AND aid=? AND state='taken'
+                              AND digest=? AND expires=? AND expires>?
+                              AND (SELECT count(*) FROM hints WHERE state='pending') < 32
+                              AND (SELECT count(*) FROM hints WHERE actor=? AND state='pending') < 2""",
+                           (*key,defer.digest,defer.expires,time.monotonic(),key[0]))
 
     @classmethod
     def paired(cls, db):
@@ -212,12 +220,19 @@ class InlineHints:
             db.execute("""CREATE TABLE IF NOT EXISTS totals (
                 host TEXT, state TEXT, n INTEGER, PRIMARY KEY(host,state)) WITHOUT ROWID""")
 
+            db.execute("""CREATE TABLE IF NOT EXISTS delay_reasons (
+                reason TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID""")
+
     def count(self, results):
-        # One aggregate write after a batch. No identifiers, payloads or timings in MCP.
-        with self.ledger.open(timeout=0) as db, db:
+        # This is the background operator only. Tolerate a short overlapping
+        # hint read. The MCP observation path below still never waits.
+        with self.ledger.open(timeout=.25) as db, db:
             db.executemany("INSERT INTO totals VALUES (?,?,1) "
                            "ON CONFLICT(host,state) DO UPDATE SET n=n+1",
                            [(r.host,r.state) for r in results])
+            db.executemany("INSERT INTO delay_reasons VALUES (?,1) "
+                           "ON CONFLICT(reason) DO UPDATE SET n=n+1",
+                           [(r.reason,) for r in results if getattr(r,"reason",None)])
 
     def observe(self, actor, method, args, result):
         if (method not in ("commit_result","read_artifact","read_lean_precheck")

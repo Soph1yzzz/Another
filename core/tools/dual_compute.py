@@ -42,6 +42,7 @@ class Advice:
     host: str
     state: str
     line: int | None = None
+    reason: str | None = None  # Local aggregate only. Never part of a proof or MCP response.
 
 
 def cpu_sample():
@@ -60,8 +61,21 @@ def windows_slots(free, fraction, reserved=0):
     return max(0, min(2, cpu, ram))
 
 
+class _SendDeadline(threading.Timer):
+    """Charge thread startup time to the same deadline as the payload."""
+    def run(self):
+        self.interval = max(0., self.interval - time.monotonic())
+        super().run()
+
+
 class Windows:
     name = "windows"
+    supervised = False  # The login task owns asynchronous cold starts.
+    SEND_SECONDS = 10
+    RESPONSE_SECONDS = 80
+    SLOT_SECONDS = SEND_SECONDS + RESPONSE_SECONDS
+    PRIORITY_RESERVED_MB = 2**30
+    PRIORITY_POLL_SECONDS = 2
 
     def __init__(self, distro="Ubuntu", reserve_mb=lambda: 0):
         self.reserve_mb = reserve_mb
@@ -69,7 +83,7 @@ class Windows:
         script = HERE / "dual_guest.py"
         guest = "/mnt/" + script.drive[0].lower() + "/" + script.as_posix()[3:]
         free = memory.windows_available_mb()
-        if not windows_slots(free, 1, reserve_mb()):
+        if reserve_mb() or not windows_slots(free, 1):
             raise RuntimeError("Host pressure")
         self.proc = subprocess.Popen(
             ["wsl.exe", "-d", distro, "--exec", "/usr/bin/python3", "-I", "-B", guest, str(free)],
@@ -112,8 +126,10 @@ class Windows:
         return True
 
     def capacity(self, drafts, *, may_restart=True):
+        self.light_slots = 0
+        self.priority_busy = False
         if time.monotonic()-self.opened>1680 or self.proc.poll()==0:
-            if not may_restart or not windows_slots(memory.windows_available_mb(),1,self.reserve_mb()):
+            if self.supervised or not may_restart or self.reserve_mb() or not windows_slots(memory.windows_available_mb(),1):
                 return 0
             self.close()
             self.__init__(self.distro, self.reserve_mb)
@@ -123,34 +139,87 @@ class Windows:
         if old is None or self.last is None or old[1] >= self.last[1]:
             return 0
         fraction = (self.last[0]-old[0]) / (self.last[1]-old[1])
-        free, reserved = memory.windows_available_mb(), self.reserve_mb()
+        return self._slots(drafts, fraction)
+
+    def _slots(self, drafts, fraction):
+        if not .1 <= fraction <= 1:
+            return 0  # No CPU headroom. Skip the database entirely.
+        reserved = self.reserve_mb()
+        if reserved == self.PRIORITY_RESERVED_MB:
+            self.priority_busy = True
+            return 0
+        free = memory.windows_available_mb()
         tier = drafts[0].tier
         if tier>memory.MEMORY_TIERS[0]:
             # Same host floor as the verifier. Guest acquires an exclusive full
             # tier reservation and rechecks its own physical budget at launch.
-            return int(.1<=fraction<=1 and free is not None and memory.windows_admission(tier,free-reserved))
+            if free is not None and free-reserved >= memory.serial_host_floor_mb(tier):
+                return 1
+            # Only base-tier drafts which fit this exact snapshot can backfill.
+            self.light_slots = windows_slots(free, fraction, reserved)
+            return 0
         count = windows_slots(free, fraction, reserved)
         return min(count, next((i for i,d in enumerate(drafts) if d.tier!=tier), len(drafts)))
 
-    def run(self, drafts, *, confirm=lambda: True):
+    def run(self, drafts, *, confirm=lambda: True, permit_until=None):
+        started = time.monotonic()
         time.sleep(.05)
-        if self.capacity(drafts, may_restart=False) < len(drafts):
-            return [Advice(self.name, "busy") for _ in drafts]
-        timer = threading.Timer(10, self.proc.kill)
+        deadline = started + self.SLOT_SECONDS
+        body = json.dumps([drafts[0].tier,[d.source for d in drafts]]).encode()+b"\n"
+        def unsent(reason):
+            return [Advice(self.name, "not_sent", reason=reason) for _ in drafts]
+
+        expiry = started + self.SEND_SECONDS
+        if permit_until is not None:
+            try:
+                expiry = min(expiry, *(permit_until(d) for d in drafts))
+            except Exception:
+                return unsent("guard")
+        # A grant expiring before the first byte can strand another, still
+        # authorized draft in this batch. Only that case permits re-selection.
+        reason = ("batch_expiry" if len(drafts)>1 and expiry < started + self.SEND_SECONDS
+                  else "admission_window")
+        if time.monotonic() >= expiry:
+            return unsent(reason)
+        gate = threading.Lock()
+        sending = expired = False
+
+        def expire():
+            nonlocal expired
+            with gate:
+                expired = True
+                if sending:
+                    self.proc.kill()
+
+        timer = _SendDeadline(expiry, expire)
         timer.start()
         try:
-            body = json.dumps([drafts[0].tier,[d.source for d in drafts]]).encode()+b"\n"
+            # Startup may block. Sample CPU, memory and both queues once after
+            # startup and the guard. Keep the original absolute grant deadline.
             try:
-                allowed = confirm() is True
+                allowed = confirm() is True and self.capacity(drafts, may_restart=False) >= len(drafts)
             except Exception:
                 allowed = False
             if not allowed:
-                return [Advice(self.name,"not_sent") for _ in drafts]
+                return unsent("guard")
+            # Only an in-flight write can kill an otherwise healthy guest.
+            # Never hold the gate during I/O: the timer must unblock a stuck pipe.
+            with gate:
+                if expired or time.monotonic() >= expiry:
+                    return unsent(reason)
+                sending = True
             self.proc.stdin.write(body)
             self.proc.stdin.flush()
+            with gate:
+                sending = False
+                if expired or time.monotonic() >= expiry:
+                    if not expired:
+                        self.proc.kill()
+                    raise TimeoutError("Local send outcome unknown")
         finally:
             timer.cancel()
-        data = self.read(80)
+            timer.join()
+        data = self.read(min(self.RESPONSE_SECONDS, max(0, deadline - time.monotonic())))
         self.resources = [(i.get("rss"), i.get("limit")) for i in data]
         out = []
         for d, item in zip(drafts, data, strict=True):
@@ -210,6 +279,7 @@ class Mac:
         self.boot, self.grants = boot, {}
         self.budget = peer.Budget()
         self.throttle = None
+        self.blocked = None
         self.peak = 0
 
     def accepts(self, draft):
@@ -223,6 +293,19 @@ class Mac:
             return False
         grant, actor, artifact = binding
         return grant.covers(actor, artifact, draft.source)
+
+    def require_scope(self, drafts):
+        for d in drafts:
+            if self.accepts(d):
+                continue
+            binding = self.grants.get(id(d))
+            if binding:
+                grant, actor, aid = binding
+                if ((grant.actor, grant.artifact, grant.digest) == (actor, aid, d.digest)
+                        and time.monotonic() >= grant.expires):
+                    # No bytes of this operation have been handed to the sender.
+                    raise peer.client.BeforeTransfer("Expired draft grant", hold=False)
+            raise ValueError("Outside scope")
 
     def private_probe(self, packet, confirm=None):
         message = dict(packet, isolated=True)
@@ -240,6 +323,7 @@ class Mac:
         self.peak = max(self.peak, sample["temp"])
 
     def capacity(self, drafts):
+        self.blocked = None
         # Keep the exact prefix of one route. Never expose a private digest
         # to a public profile, even in a mixed wave.
         public = drafts[0].digest in self.public
@@ -250,8 +334,7 @@ class Mac:
                 break
             prefix.append(d)
         hashes = [d.digest for d in prefix]
-        if not all(self.accepts(d) for d in prefix):
-            raise ValueError("Outside scope")
+        self.require_scope(prefix)
         private = not set(hashes) <= self.public
         try:
             if private and self.pilot is None:
@@ -261,23 +344,29 @@ class Mac:
                 status = peer.probe(self.private_probe, [], boot=self.boot)
                 self.observe(status["sample"])
                 if not all(self.accepts(d) for d in prefix):
+                    self.blocked = "grant_expired"
                     return 0
             sender = self.private_probe if private else self.send
             if private and self.pilot is not None:
                 sender = lambda pkt: self.private_probe(pkt,lambda: all(self.accepts(d) for d in prefix))
             info = peer.probe(sender, hashes, boot=self.boot if private else None)
         except peer.PeerBusy:
+            self.blocked = "peer_busy"
             return 0
         self.observe(info["sample"])
         if private:
             # One full Mathlib import can use most of the 10 GiB unit.
-            return int(info["slots"] > 0 and info["sample"]["memory"] >= peer.RESERVE + peer.single.HEAVY_MIB
-                       and info["sample"]["temp"] < (72 if self.budget.cooling else 79))
+            if not (info["sample"]["memory"] >= peer.RESERVE + peer.single.HEAVY_MIB):
+                self.blocked = "peer_memory"
+            elif not info["sample"]["temp"] < (72 if self.budget.cooling else 79):
+                self.blocked = "peer_temperature"
+            elif not info["slots"] > 0:
+                self.blocked = "peer_busy"
+            return int(self.blocked is None)
         return self.budget.select(hashes, info)
 
     def run(self, drafts):
-        if not all(self.accepts(d) for d in drafts):
-            raise ValueError("Outside scope")
+        self.require_scope(drafts)
         rows = [dict(content=d.source, artifact_hash=d.digest) for d in drafts]
         start = time.monotonic()
         jobs = [peer.job(row, int(time.time())+peer.single.MAX_TIME) for row in rows]
@@ -325,13 +414,15 @@ class Pool:
             return 0 < left and left+local < other
         return False
 
-    def run(self, drafts, seconds=90, *, completed=None):
+    def run(self, drafts, seconds=90, *, completed=None, windows_permit=None):
         if not 1 <= len(drafts) <= 32 or not all(type(d) is Draft for d in drafts):
             raise ValueError("Invalid work")
         # Admission window only. In-flight, bounded operations drain without replay.
         deadline = time.monotonic()+seconds
         pending = dict(enumerate(drafts))
         replies = [Advice("none","deferred") for d in drafts]
+        blocked = "admission_window"
+        reasons = {}
         active, next_try = {}, {}
         errors = []
         def finish(i):
@@ -347,6 +438,8 @@ class Pool:
             while active or pending:
                 now = time.monotonic()
                 available = [h for h in self.hosts if h not in self.disabled]
+                if not available:
+                    blocked = "disabled"
                 if not active and (now >= deadline or not available or
                         not any(h.accepts(d) for h in available for d in pending.values())):
                     break
@@ -385,9 +478,24 @@ class Pool:
                                 if i not in pending:
                                     break
                                 selected.append(i)
+                            if not value and isinstance(host, Windows) and getattr(host, "light_slots", 0):
+                                # Reuse the same probe, retaining original indices even
+                                # if the Mac claimed some drafts during the sample.
+                                selected = [i for i in ids if i in pending and
+                                            drafts[i].tier == memory.MEMORY_TIERS[0]][:host.light_slots]
                             if not selected:
+                                if isinstance(host, Windows) and getattr(host, "priority_busy", False):
+                                    # Taken grants are not carried to a subsequent batch.
+                                    # Back off this host only, retaining a chance to resume.
+                                    next_try[host] = time.monotonic()+host.PRIORITY_POLL_SECONDS
+                                    continue
+                                if isinstance(host, Mac) and getattr(host, "blocked", None):
+                                    # A private probe covers only the first draft.
+                                    reasons[ids[0]] = host.blocked
                                 next_try[host] = time.monotonic()+(.35 if not value else .01)
                                 continue
+                            for i in selected:
+                                reasons.pop(i, None)
                             if time.monotonic() >= deadline:
                                 continue
                             try:
@@ -396,6 +504,7 @@ class Pool:
                                 self.faults["admission"] = type(exc).__name__
                                 allowed = False
                             if not allowed or time.monotonic() >= deadline:
+                                blocked = "guard" if not allowed else "admission_window"
                                 deadline = 0
                                 continue
                             group = [pending[i] for i in selected]
@@ -408,6 +517,8 @@ class Pool:
                             for i in selected:
                                 pending.pop(i)
                             if not claimed:
+                                for i in selected:
+                                    replies[i] = Advice("none","deferred",reason="claim")
                                 continue
                             if time.monotonic() >= deadline:
                                 for i in selected:
@@ -415,6 +526,8 @@ class Pool:
                                     finish(i)
                                 continue
                             opts = {"confirm":self.guard} if isinstance(host,Windows) else {}
+                            if opts and windows_permit is not None:
+                                opts["permit_until"] = windows_permit
                             active[threads.submit(host.run,group,**opts)] = host,selected,time.monotonic()
                         else:
                             elapsed = time.monotonic()-started
@@ -438,7 +551,7 @@ class Pool:
                             next_try[host] = time.monotonic()+peer.client.BACKOFF[0]
                         if started is not None:
                             for i in ids:
-                                replies[i] = Advice(host.name, "not_sent")
+                                replies[i] = Advice(host.name, "not_sent", reason="before_transfer")
                     except Exception as exc:
                         self.faults[host.name] = type(exc).__name__
                         self.disabled.add(host)
@@ -451,4 +564,6 @@ class Pool:
                             finish(i)
         if errors:
             raise errors[0]
+        for i in pending:
+            replies[i] = Advice("none","deferred",reason=reasons.get(i, blocked))
         return replies

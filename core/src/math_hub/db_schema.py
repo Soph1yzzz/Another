@@ -390,6 +390,13 @@ CREATE INDEX IF NOT EXISTS idx_literal_revision_order ON claim_revisions(created
 CREATE INDEX IF NOT EXISTS idx_literal_literature_order ON literature(retrieved_at DESC,lit_id);
 CREATE INDEX IF NOT EXISTS idx_precheck_running_target ON lean_prechecks(artifact_id,artifact_hash) WHERE state='RUNNING';
 CREATE INDEX IF NOT EXISTS idx_search_artifact_meta ON artifacts(problem_id,created_at DESC,artifact_id,title,content_hash);
+-- Keep both metadata reads away from overflow pages containing proof text.
+CREATE INDEX IF NOT EXISTS idx_artifact_catalog
+  ON artifacts(problem_id,created_at,artifact_id,claim_id,claim_version,branch_id,kind,title,content_hash,actor_id);
+CREATE INDEX IF NOT EXISTS idx_lane_page ON lane_queue(created_at,target_hash);
+CREATE INDEX IF NOT EXISTS idx_lane_problem_page ON lane_queue(problem_id,created_at,target_hash);
+CREATE INDEX IF NOT EXISTS idx_artifact_titles
+  ON artifacts(created_at DESC,artifact_id,problem_id,claim_id,claim_version,title);
 CREATE INDEX IF NOT EXISTS idx_vjobs_upload_state ON verification_jobs(artifact_id,status);
 CREATE INDEX IF NOT EXISTS idx_recent_served ON verification_jobs(finished_at DESC,requested_by) WHERE status='DONE';
 CREATE INDEX IF NOT EXISTS idx_artifacts_claim ON artifacts(claim_id, claim_version);
@@ -417,6 +424,7 @@ CREATE INDEX IF NOT EXISTS idx_archive_problem_page
 CREATE INDEX IF NOT EXISTS idx_claim_history_order
   ON events(problem_id,entity_id,event_id)
   WHERE entity_type='claim' AND event_type IN ('CLAIM_PROPOSED','CONFLICT_BRANCHED','CLAIM_UPDATED');
+CREATE INDEX IF NOT EXISTS idx_archive_claim_artifact ON research_archives(claim_id,artifact_id);
 CREATE INDEX IF NOT EXISTS idx_archive_claim_status_order ON research_archives(claim_id,status,archive_id);
 CREATE INDEX IF NOT EXISTS idx_evidence_artifact_hash ON verification_evidence(artifact_hash,verdict,created_at);
 CREATE INDEX IF NOT EXISTS idx_evidence_artifact_order ON verification_evidence(claim_id,claim_version,artifact_id,created_at);

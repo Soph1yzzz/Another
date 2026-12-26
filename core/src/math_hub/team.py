@@ -7,6 +7,7 @@ from .worker_identity import family_of,requires_invite,enrolled
 from . import discovery
 
 MODES=("DISCOVERY","ADVERSARIAL_AUDIT")
+PRESENCE_WINDOW = timedelta(minutes=30)
 KINDS=("QUESTION","HELP_REQUEST","HYPOTHESIS","RESPONSE","CRITIQUE","INSIGHT","REVISION_REQUEST","DISCUSSION","PROPOSAL")
 SCHEMA="""
 CREATE TABLE IF NOT EXISTS team_closure_cooldown(actor_id TEXT PRIMARY KEY REFERENCES actors(actor_id), until_at TEXT NOT NULL);
@@ -54,11 +55,21 @@ def presence(conn,actor,at=None):
 def cooldown(conn,actor,at,phase):
     conn.execute("DELETE FROM team_presence WHERE actor_id=?",(actor,))
     conn.execute("INSERT INTO team_closure_cooldown VALUES (?,?) ON CONFLICT(actor_id) DO UPDATE SET until_at=max(until_at,excluded.until_at)",(actor,(at+window(phase)).isoformat()))
+def check_in_due(conn, actor):
+    """Identity reads never enroll a voter, acquire a lease, or select a target."""
+    at = now()
+    return bool(conn.execute("""
+        SELECT 1 WHERE NOT EXISTS (
+            SELECT 1 FROM team_presence WHERE actor_id=? AND seen_at>?)
+        AND NOT EXISTS (
+            SELECT 1 FROM team_closure_cooldown WHERE actor_id=? AND until_at>?)
+        """, (actor, (at-PRESENCE_WINDOW).isoformat(), actor, at.isoformat())).fetchone())
+
 def active(conn,at):
     query="SELECT p.actor_id FROM team_presence p WHERE p.seen_at>?"
     if requires_invite():
         query+=" AND EXISTS (SELECT 1 FROM research_worker_invites i WHERE i.redeemed_actor_id=p.actor_id AND (i.credential_version>=4 OR i.activation_existing=1))"
-    return sorted([r[0] for r in conn.execute(query,((at-timedelta(minutes=30)).isoformat(),)) if worker(r[0])],key=lambda a:a.split("-",1)[1],reverse=True)
+    return sorted([r[0] for r in conn.execute(query,((at-PRESENCE_WINDOW).isoformat(),)) if worker(r[0])],key=lambda a:a.split("-",1)[1],reverse=True)
 def latest(conn):
     return conn.execute("SELECT * FROM team_elections ORDER BY round_no DESC LIMIT 1").fetchone()
 def focus(conn):

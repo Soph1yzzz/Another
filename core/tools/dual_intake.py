@@ -15,6 +15,22 @@ from math_hub.v4_composition import _formal_target
 from math_hub.draft_ledger import DispatchLog, Grant, InlineHints
 
 
+def _formal_reserve(conn, *, cold=False):
+    """Use a warm guest only when send and response both fit before a known retry."""
+    from math_hub.memory_budget import MEMORY_TIERS
+    # Cold hashing can outlast any retry interval. Look only at the status
+    # indexes and leave both queues alone, even if all retries are delayed.
+    if not conn.execute("""SELECT
+            EXISTS(SELECT 1 FROM lean_prechecks WHERE state IN ('RUNNING','QUEUED'))
+            OR EXISTS(SELECT 1 FROM verification_jobs WHERE status IN ('RUNNING','QUEUED'))"""
+            ).fetchone()[0]:
+        return 0
+    if cold or exclusive_resources.pending_stages_by(conn, Windows.SLOT_SECONDS):
+        return Windows.PRIORITY_RESERVED_MB
+    # Leave a full normal verification tier untouched, even during backoff.
+    return MEMORY_TIERS[1]
+
+
 class Intake:
     def __init__(self, db, actors, pool, ledger=None):
         self.ledger = ledger
@@ -188,7 +204,10 @@ class Intake:
                 def completed(d,r):
                     key = lookup[id(d)]
                     if self.ledger is not None:
-                        self.ledger.finish(key,r.state)
+                        # Only a pre-write expiry can release a sibling for
+                        # re-selection. Never regenerate a grant from the DB.
+                        defer = todo[key][1] if self.mail and r.reason=="batch_expiry" else None
+                        self.ledger.finish(key,r.state,defer=defer)
                     if r.state in ("deferred","busy","not_sent"):
                         return
                     hint = dict(state=r.state,error_line=r.line,advisory=True,
@@ -204,7 +223,12 @@ class Intake:
                         if len(self.done)>512:
                             self.done.popitem(last=False)
                 try:
-                    results = self.pool.run(list(ready.values()),seconds=20,completed=completed)
+                    def permit_until(d):
+                        key = lookup[id(d)]
+                        grant = todo[key][1]
+                        return grant.expires if grant is not None and grant.covers(*key, d.source) else 0.
+                    results = self.pool.run(list(ready.values()),seconds=20,completed=completed,
+                                            windows_permit=permit_until if self.mail else None)
                     if self.mail:
                         self.mail.count(results)
                 finally:
@@ -271,17 +295,17 @@ def _attach(service,policy_file,config,pin,distro,isolated_boot,pilot,ledger,*,l
                 if any(not any(g.digest==h and g.actor==actor and g.artifact==aid
                                and actor in policy.actors and time.monotonic()<g.expires
                                for g,actor,aid in mac.grants.values()) for h in requested):
-                    raise peer.client.BeforeTransfer("No live commit grant")
+                    expired = all(any(g.digest==h and g.actor==actor and g.artifact==aid
+                                      and actor in policy.actors and time.monotonic()>=g.expires
+                                      for g,actor,aid in mac.grants.values()) for h in requested)
+                    raise peer.client.BeforeTransfer("No live commit grant", hold=not expired)
             return pilot.send(packet,confirm=check)
         return peer.client.exchange(config,packet,advisory=True,confirm=check)
 
     db = service.db
-    def reserve():
+    def reserve(*, cold=False):
         with db.read_tx() as conn:
-            if (conn.execute("SELECT 1 FROM verification_jobs WHERE status IN ('QUEUED','RUNNING') LIMIT 1").fetchone()
-                    or conn.execute("SELECT 1 FROM lean_prechecks WHERE state='RUNNING' LIMIT 1").fetchone()):
-                return 2**30
-        return 0
+            return _formal_reserve(conn,cold=cold)
 
     win = None
     mac = Mac(send, () if live else policy.public, boot=isolated_boot, pilot=pilot)
@@ -306,15 +330,22 @@ def _attach(service,policy_file,config,pin,distro,isolated_boot,pilot,ledger,*,l
                         retry_after = time.monotonic()+peer.client.BACKOFF[0]
                     else:
                         local = future.result()
-                        if local in intake.pool.disabled:
-                            return
-                        if local.proc.poll() == 0 or time.monotonic()-local.opened > 1670:
-                            local.close()
+                        status = local.proc.poll()
+                        failed = local in intake.pool.disabled or status not in (None, 0)
+                        if failed or status is not None or time.monotonic()-local.opened > 1670:
+                            # Retire only this instance. An unconfirmed draft
+                            # remains fenced in the independent dispatch ledger.
                             intake.pool.hosts = (mac,)
+                            intake.pool.disabled.discard(local)
+                            intake.pool.cost.pop(local, None)
                             future = None
+                            if failed:
+                                retry_after = time.monotonic()+peer.client.BACKOFF[0]
+                            local.close()
                         else:
+                            local.supervised = True
                             intake.pool.hosts = (local,mac)
-                if future is None and time.monotonic()>=retry_after and not reserve():
+                if future is None and time.monotonic()>=retry_after and not reserve(cold=True):
                     future = executor.submit(Windows,distro,reserve)
             intake.warm = warm
             try:

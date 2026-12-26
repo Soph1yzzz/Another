@@ -123,7 +123,7 @@ def test_serial_steady_range_only_for_approved_tier():
     assert budget.steady_advice_mb(8192,17000,2) is None
     assert budget.steady_advice_mb(8192,None) is None
     assert budget.steady_advice_mb(8192,6143) is None
-    assert budget.steady_advice_mb(8192,6144)==3328
+    assert budget.steady_advice_mb(8192,6144)==6656
     assert budget.steady_advice_mb(8192,17408)==3328
     assert budget.steady_advice_mb(8192,18432)==2560
     assert budget.steady_advice_mb(8192,20992) is None
@@ -139,7 +139,7 @@ def test_real_gate_then_budgeted_pass(monkeypatch):
     def run(cmd,**kw):
         received.append(json.loads(kw["input"]))
         return subprocess.CompletedProcess(cmd,0,json.dumps(dict(exit_code=0,stdout="",stderr="",toolchain_version="fixture")),"")
-    monkeypatch.setattr(v.subprocess,"run",run)
+    monkeypatch.setattr(v,"_run_lean",run)
     def attempt(tier):
         v._lean_runner_once("theorem t : True := trivial","t",formal_statement="theorem t : True",memory_mb=tier)
     monkeypatch.setattr(v,"_partial_unmet_until",999999999.)

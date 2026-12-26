@@ -82,21 +82,27 @@ def health(conn):
             "host_available_mb":windows_available_mb(),"policy":"bounded priority at stage boundaries; no forced termination"}
 
 
-def has_pending_stages(db):
-    """Idle hint only: RUNNING rows also require crash-recovery polling.
-
-    A submission racing this snapshot waits at most one normal poll interval.
-    This function does not claim work or make a certification decision.
-    """
+def pending_stages_by(conn, seconds=0):
+    """Conservative scheduling hint in one snapshot. Never claims or certifies."""
+    from datetime import datetime, timezone
     import time
-    from .db import utc_now
-    now=utc_now(); epoch=time.time()
+    epoch = time.time() + seconds
+    # Formal retry clocks are UTC text; precheck clocks are Unix seconds.
+    cutoff = datetime.fromtimestamp(epoch, timezone.utc).isoformat()
+    return bool(conn.execute("""SELECT 1 WHERE
+        EXISTS(SELECT 1 FROM verification_jobs WHERE status='RUNNING')
+        OR EXISTS(SELECT 1 FROM lean_prechecks WHERE state='RUNNING')
+        OR EXISTS(SELECT 1 FROM lean_prechecks p LEFT JOIN lean_precheck_retry_state r USING(precheck_id)
+                  WHERE p.state='QUEUED' AND (r.ready_at IS NULL OR r.ready_at<=?))
+        OR EXISTS(SELECT 1 FROM verification_jobs j LEFT JOIN verification_retry_state r USING(job_id)
+                  WHERE j.status='QUEUED' AND (r.ready_at IS NULL OR r.ready_at<=?))""",
+        (epoch,cutoff)).fetchone())
+
+
+def has_pending_stages(db):
+    """Idle hint only. RUNNING rows still require crash-recovery polling."""
     with db.read_tx() as conn:
-        return bool(conn.execute('''SELECT
-            EXISTS(SELECT 1 FROM verification_jobs j LEFT JOIN verification_retry_state r USING(job_id)
-              WHERE j.status='RUNNING' OR (j.status='QUEUED' AND (r.ready_at IS NULL OR r.ready_at<=?)))
-            OR EXISTS(SELECT 1 FROM lean_prechecks p LEFT JOIN lean_precheck_retry_state r USING(precheck_id)
-              WHERE p.state='RUNNING' OR (p.state='QUEUED' AND (r.ready_at IS NULL OR r.ready_at<=?)))''',(now,epoch)).fetchone()[0])
+        return pending_stages_by(conn)
 
 
 def lane_pending(db, kind, lane, ceiling):

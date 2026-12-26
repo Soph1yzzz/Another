@@ -111,7 +111,7 @@ def test_constrained_retry_resamples_host(monkeypatch, second, launch):
         return subprocess.CompletedProcess(cmd, 0, json.dumps(dict(
             exit_code=0, stdout="", stderr="", toolchain_version="fixture")), "")
 
-    monkeypatch.setattr(verifier.subprocess, "run", run)
+    monkeypatch.setattr(verifier, "_run_lean", run)
     result = verifier._lean_runner_once("theorem t : True := trivial", "t",
         formal_statement="theorem t : True", memory_mb=12288, prior_waits=8)
     assert bool(seen) == launch

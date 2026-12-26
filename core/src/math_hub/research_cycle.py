@@ -145,7 +145,7 @@ def _queue_entries(svc,conn,*,include_archived=True,target_cache=None,revision_c
     if page is not None:
         problem, size, start = page
         if problem is not None:
-            sql += " WHERE q.problem_id=?"
+            sql += (" WHERE" if include_archived else " AND") + " q.problem_id=?"
             args = (problem,)
         args += (size, start)
     sql += " ORDER BY q.created_at,q.target_hash"

@@ -131,10 +131,18 @@ def dispatch_tool(svc: ResearchHubService, name: str, args: dict[str, Any], *, a
     handle = args.get("existing_worker_handle") if name == "join_research" else args.get("worker_handle")
     if handle is not None:
         # Verify before creating a lock file; verify again under the fence.
+        check_in = False
         with svc.db.read_tx() as conn:
             worker_identity.validate_family(svc, actor_id, auth_token, conn=conn)
             worker, _ = worker_identity._identity(handle, actor_id)
             worker_identity.validate_worker(svc, worker, handle, conn=conn)
+            if (name == "get_research_identity" and team.enabled()
+                    and not any(args.get(k) is not None for k in
+                                ("next_receipt_key", "write_receipt_key", "check_dependencies"))):
+                try:
+                    check_in = team.check_in_due(conn, worker)
+                except sqlite3.Error:
+                    pass  # Optional reminder only. Authentication still runs in full.
         added_read=(
             (name=="get_verification_profile" and ("composition" in args or args.get("certificate_bundle") is True))
             or (name=="list_research_directions" and "graph" in args)
@@ -160,7 +168,14 @@ def dispatch_tool(svc: ResearchHubService, name: str, args: dict[str, Any], *, a
                 worker_identity.validate_worker(svc,worker,handle)
                 return result
         with worker_identity.worker_operation(svc.db, worker):
-            return _dispatch_tool(svc, name, args, actor_id=actor_id, auth_token=auth_token, session_id=session_id)
+            result = _dispatch_tool(svc, name, args, actor_id=actor_id, auth_token=auth_token, session_id=session_id)
+            if check_in and result["hub_version"] == V4_VERSION:
+                result["team_check_in"] = (
+                    "At your next safe research checkpoint, call next_research_problem "
+                    "with a fresh 64-character lowercase hex idempotency_key per new request. "
+                    "Resolve uncertain calls by receipt first. Complete required steps before Next. "
+                    "Prioritize assigned SEMANTIC_ALIGNMENT and review independently.")
+            return result
     return _dispatch_tool(svc, name, args, actor_id=actor_id, auth_token=auth_token, session_id=session_id)
 
 

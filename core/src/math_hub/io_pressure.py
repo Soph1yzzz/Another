@@ -44,7 +44,9 @@ def serial_tier_ceiling():
     available = windows_available_mb()
     distant = (now < _large_retry_after and available is not None and
                available < serial_host_floor_mb(12288) - MAX_RETRY_GAP_MB)
-    if now >= _heavy_after or (windows_admission(_paused_mb, available) and available >= _paused_floor):
+    # None means that a Windows sample cannot release a guest-side hold.
+    if now >= _heavy_after or (_paused_floor is not None and windows_admission(_paused_mb, available)
+                               and available >= _paused_floor):
         return 8192 if distant else None
     for tier in (12288, 8192):
         if tier < _paused_mb and available is not None and available >= serial_host_floor_mb(tier):

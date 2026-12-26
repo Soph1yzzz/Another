@@ -77,12 +77,14 @@ def _guest_sample():
     return out
 
 
-def digest(p,discard_cache=False,*,cost=None,discard_bytes=0):
+def digest(p,discard_cache=False,*,cost=None,discard_bytes=0,size_hint=None):
     with p.open("rb") as f:
         # Hint sequential access for large files only. This never permits a
         # cached digest or omitting an entry from the trusted manifest.
         try:
-            if os.fstat(f.fileno()).st_size >= 1048576:
+            # Reuse the enumeration size for the I/O hint only. Always hash
+            # through EOF, even if the file has changed since enumeration.
+            if (size_hint if size_hint is not None else os.fstat(f.fileno()).st_size) >= 1048576:
                 os.posix_fadvise(f.fileno(),0,0,os.POSIX_FADV_SEQUENTIAL)
         except (AttributeError,OSError):
             pass
@@ -274,7 +276,7 @@ def verify_profile(home=None,*,discard_cache=False,cost=None,advice_mb=None,quie
             stats = [] if cost is not None else None
             extent = plan.get((name,rel),0) if plan is not None else 0
             release = discard_cache and (plan is None or extent > 0)
-            value = digest(p,release,cost=stats,discard_bytes=extent)
+            value = digest(p,release,cost=stats,discard_bytes=extent,size_hint=size)
             return rel,["file",size,value],stats
         # Bound queued futures and simultaneous reads. Every file is still
         # digested and the full manifest is compared before starting Lean.
@@ -712,6 +714,27 @@ def reclaim_profile_cache(home=None, *, target_mb=None):
         for fd in slots: os.close(fd)
 
 
+# The parent can take up to five seconds to resample Windows. Give it
+# additional scheduling time, but never let a frozen parent hold the lease.
+POST_HASH_REPLY_SECONDS = 15
+
+
+def _host_allows_launch():
+    # This is the one-shot helper, before any Lean process or temporary
+    # proof files. A stalled pipe (including a partial line) cannot safely
+    # receive diagnostics. Exit without flushing it, releasing the flock.
+    deadline = time.monotonic() + POST_HASH_REPLY_SECONDS
+    watchdog = threading.Timer(POST_HASH_REPLY_SECONDS, os._exit, args=(75,))
+    watchdog.start()
+    try:
+        print("POST_HASH", flush=True)
+        reply = sys.stdin.readline(8)
+        return reply == "RUN\n" and time.monotonic() < deadline
+    finally:
+        watchdog.cancel()
+        watchdog.join()
+
+
 def main() -> None:
     import resource
     if len(sys.argv)==2 and sys.argv[1]=='--require-full-hash':
@@ -730,7 +753,8 @@ def main() -> None:
             except OSError: pass
         child(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], int(sys.argv[5]), [Path(p) for p in json.loads(sys.argv[6])],sys.argv[7] if len(sys.argv)>7 else "Candidate",int(sys.argv[8]) if len(sys.argv)>8 else 4096)
         return
-    req = json.load(sys.stdin)
+    host_check = sys.argv[1:] == ["--host-check"]
+    req = json.loads(sys.stdin.readline()) if host_check else json.load(sys.stdin)
     memory_mb=validate_memory_tier(req.get("memory_mb",4096))
     parallel=req.get("max_parallel",1)
     slot=reserve(Path.home(),memory_mb,parallel)
@@ -758,15 +782,8 @@ def main() -> None:
     toolchain,libraries=snapshot[1] if snapshot else verify_profile(
         discard_cache=discard_cache,cost=cost,advice_mb=req.get("advice_mb"),
         quiet=stream or req.get("quiet_hash") is True)
-    if stream:
-        # A kernel can decline page advice. Check again before launching Lean.
-        free = linux_available_mb()
-        if not linux_admission(memory_mb, free):
-            print(json.dumps({"exit_code":127,"stdout":"","stderr":"Guest RAM after full hash",
-                "toolchain_version":"unavailable","unavailable":True,"resource_kind":"ADMISSION_WAIT",
-                "diagnostics":[{"stage":"admission","memory_mb":memory_mb,"guest_available_mb":free}]}))
-            return
     profile_seconds=round(time.monotonic()-profile_started,6)
+    profile_mode = "dm_verity_snapshot" if snapshot else "full_hash"
     if cost is not None:
         if discard_cache and not snapshot and req.get("advice_mb"):
             cost["advice_mb"]=req["advice_mb"]
@@ -774,6 +791,19 @@ def main() -> None:
         cost["end_ms"] = time.time_ns()//1000000
         cost["after"] = _guest_sample()
         cost.pop("_next_sample_ns", None)
+    if host_check or stream:
+        # Only the trusted helper can ask, before any candidate or checker.
+        # Lost, denied or malformed responses cannot authorize execution.
+        allowed = not host_check or _host_allows_launch()
+        free = linux_available_mb()
+        if not allowed or not linux_admission(memory_mb, free):
+            os.close(slot)  # No child has inherited it. Release before writing diagnostics.
+            print(json.dumps({"exit_code":127,"stdout":"","stderr":"RAM after full hash",
+                "toolchain_version":"unavailable","unavailable":True,"resource_kind":"ADMISSION_WAIT",
+                "cost":cost,"diagnostics":[{"stage":"admission","memory_mb":memory_mb,
+                    "guest_available_mb":free,"mode":profile_mode,"profile_wall_seconds":profile_seconds,
+                    "stream_retry":stream}]}))
+            return
     if not (toolchain / "bin" / "lean").is_file():
         raise RuntimeError("Pinned Lean toolchain unavailable")
     timeout = max(1, min(600, int(req["timeout"])))
@@ -783,7 +813,7 @@ def main() -> None:
         dep_dir.mkdir()
         base_libraries=libraries
         records=[]
-        diagnostics = [{"stage":"trusted_environment","mode":"dm_verity_snapshot" if snapshot else "full_hash",
+        diagnostics = [{"stage":"trusted_environment","mode":profile_mode,
                         "stream_retry":stream, "quiet_hash":stream or req.get("quiet_hash") is True,
                         "profile_wall_seconds":profile_seconds,
                         "discard_profile_cache":discard_cache and not bool(snapshot)}]

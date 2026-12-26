@@ -185,7 +185,11 @@ def steady_advice_mb(memory_mb, available_mb, parallel=1):
     if (parallel != 1 or memory_mb != 8192 or type(available_mb) is not int
             or not windows_admission(memory_mb,available_mb)):
         return None
-    projected = max(WARM_FLOOR_MB, available_mb-COLD_GROWTH_MB)
+    # A cold pass on a constrained machine can displace the entire warm
+    # floor. Narrow advice as headroom returns. Never use this projection
+    # to authorize a run: both hosts measure again after the full pass.
+    margin = max(0, available_mb - serial_host_floor_mb(memory_mb) - HOST_CACHE_PRESSURE_MB)
+    projected = max(min(WARM_FLOOR_MB, margin), available_mb-COLD_GROWTH_MB)
     return max(0,windows_floor_mb(memory_mb)+CACHE_HEADROOM_MB-projected) or None
 
 
