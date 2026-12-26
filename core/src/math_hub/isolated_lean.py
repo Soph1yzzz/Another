@@ -5,6 +5,7 @@ stdout is never used as evidence. No host home, project, or network is exposed.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
@@ -111,7 +112,7 @@ def check_module_axioms(output, spec):
 def files_for(name):
     return [name+suffix for suffix in (".olean",".olean.private",".olean.server")]
 
-def copy_module(src,dest,name,expected_hashes=None):
+def copy_module(src,dest,name,expected_hashes=None,*,byte_limit=None):
     """Pin the directory and each file descriptor; hash exactly the bytes copied."""
     hashes={}
     directory=os.open(src,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
@@ -132,6 +133,10 @@ def copy_module(src,dest,name,expected_hashes=None):
                     while chunk:=reader.read(1024*1024):
                         total+=len(chunk)
                         if total>128*1024**2: raise RuntimeError("Compiled module size limit")
+                        if byte_limit is not None:
+                            byte_limit -= len(chunk)
+                            if byte_limit < 0:
+                                raise RuntimeError("Dependency scratch limit exceeded")
                         writer.write(chunk)
                         h.update(chunk)
                 hashes[filename]=h.hexdigest()
@@ -140,6 +145,46 @@ def copy_module(src,dest,name,expected_hashes=None):
         return hashes
     finally:
         os.close(directory)
+
+# Only short-lived, already attested dependency copies qualify. The shared
+# cache itself is never put on LEAN_PATH. Limit total payload even if a file
+# grows while being copied. Nothing here can authorize a proof.
+RAM_COPY_MB = 256
+
+
+def _ram_dependencies(stack, cache, modules, memory_mb):
+    if not cache or not modules or not all(s.get("cache_hashes") for s in modules):
+        return None
+    shm = Path("/dev/shm")
+    try:
+        info = shm.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or shm.resolve() != shm or info.st_uid != 0
+                or not info.st_mode & stat.S_ISVTX):
+            return None
+        mounts = [line.split(" - ", 1)[1].split()[0]
+                  for line in Path("/proc/self/mountinfo").read_text().splitlines()
+                  if line.split()[4] == str(shm)]
+        if mounts != ["tmpfs"] or shutil.disk_usage(shm).free < 2 * RAM_COPY_MB * 1048576:
+            return None
+        free = linux_available_mb()
+        if free is None or not linux_admission(memory_mb, free - RAM_COPY_MB):
+            return None
+        with ExitStack() as trial:
+            dest = Path(trial.enter_context(tempfile.TemporaryDirectory(dir=shm, prefix="another-deps-")))
+            budget = RAM_COPY_MB * 1048576
+            for spec in modules:
+                hashes = copy_module(cache/spec["cache_key"], dest, spec["name"],
+                                     spec["cache_hashes"], byte_limit=budget)
+                budget -= sum((dest/name).stat().st_size for name in hashes)
+            if not linux_admission(memory_mb, linux_available_mb()):
+                return None
+            stack.enter_context(trial.pop_all())
+            return dest
+    except (OSError, RuntimeError, IndexError):
+        # Never import a partially copied tree. The disk path authenticates
+        # each file afresh or recompiles it under the normal verifier.
+        return None
+
 
 def private_cache_root(home,namespace):
     parent=home/".another-trusted-modules-v1"
@@ -807,7 +852,7 @@ def main() -> None:
     if not (toolchain / "bin" / "lean").is_file():
         raise RuntimeError("Pinned Lean toolchain unavailable")
     timeout = max(1, min(600, int(req["timeout"])))
-    with tempfile.TemporaryDirectory(prefix="math-hub-lean-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="math-hub-lean-") as tmp, ExitStack() as scratch:
         work = Path(tmp)
         dep_dir=work/"verified-modules"
         dep_dir.mkdir()
@@ -899,9 +944,17 @@ def main() -> None:
                 if hashlib.sha256(spec["source"].encode("utf-8")).hexdigest()!=name.removeprefix("HubDep_"):
                     raise RuntimeError("Module source hash mismatch")
                 seen.add(name)
+            # Validate every source and identifier before reading any cache path.
+            ram = (_ram_dependencies(scratch, cache_root, modules, memory_mb)
+                   if host_check and parallel == 1 and memory_mb >= 8192 else None)
+            if ram is not None:
+                dep_dir = ram
+                diagnostics.append({"stage":"dependency_scratch","storage":"tmpfs"})
+            for spec in modules:
+                name,key=spec["name"],spec["cache_key"]
                 cache=cache_root/key if cache_root is not None else None
-                cached=False
-                if spec.get("cache_hashes") and cache is not None:
+                cached = ram is not None
+                if not cached and spec.get("cache_hashes") and cache is not None:
                     try:
                         copy_module(cache,dep_dir,name,spec["cache_hashes"])
                         cached=True

@@ -48,20 +48,26 @@ def _checkpoint(conn, path):
 def _maintain(conn, path, stop, interval, running=None):
     from .io_pressure import disk_busy, recent_io_pressure
     seen = None
+    recycled_size = None
     deferred = 0
     while not stop.wait(interval):
         try:
             version = conn.execute("PRAGMA data_version").fetchone()[0]
-            # Avoid repeatedly starting optional checkpoints alongside Lean.
-            # Allow six extra ticks under I/O pressure, never defer a large WAL. SQLite's own
-            # automatic checkpointing and durability settings remain untouched.
+            # PASSIVE does not shrink the file. A previously drained high
+            # water mark is not a count of live frames. Defer only for a
+            # bounded interval. New growth or an incomplete pass takes priority.
+            size = _size(path)
             if (version != seen and ((running is not None and running.is_set()) or disk_busy())
-                    and deferred < (18 if recent_io_pressure() else 12) and _size(path) < 4 * 1024**2):
+                    and deferred < (18 if recent_io_pressure() else 12)
+                    and (size < 4 * 1024**2 or size == recycled_size)):
                 deferred += 1
                 continue
             deferred = 0
-            if version != seen and _checkpoint(conn, path):
-                seen = version
+            if version != seen:
+                recycled_size = None
+                if _checkpoint(conn, path):
+                    seen = version
+                    recycled_size = size
         except sqlite3.Error as exc:
             _record(path, dict(at_ms=time.time_ns() // 1000000, error=type(exc).__name__))
 

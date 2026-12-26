@@ -11,6 +11,7 @@ from ctypes import wintypes as wt
 _latest={}
 _pause_until=0
 _next_probe=0
+_next_stall_probe=0
 _heavy_after=0
 
 
@@ -68,13 +69,19 @@ def disk_busy():
 
 
 def _record(row):
-    global _latest, _pause_until, _next_probe
+    global _latest, _pause_until, _next_probe, _next_stall_probe
     now=time.monotonic()
     def busy(x):
         return x.get("queue",0)>=8 or max(x.get("read_ms",0),x.get("write_ms",0))>=100
-    # Two consecutive overloaded samples. Allow a fresh probe at least
-    # every 15 seconds, even under continuous pressure.
-    if busy(row) and busy(_latest) and now>=_next_probe:
+    # Ordinary pressure needs two samples and allows a probe every 15s.
+    # A single second-scale stall can hide subsequent samples. Back off
+    # new stages, without interrupting any job or changing its proof verdict.
+    if (row.get("queue", 0) >= 32 or
+            max(row.get("read_ms", 0), row.get("write_ms", 0)) >= 1000):
+        if now >= _next_stall_probe:
+            _pause_until = now + 30
+            _next_probe = _next_stall_probe = now + 45
+    elif busy(row) and busy(_latest) and now>=_next_probe:
         _pause_until=now+6
         _next_probe=now+15
     _latest=row

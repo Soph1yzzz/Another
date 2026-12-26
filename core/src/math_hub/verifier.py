@@ -423,7 +423,7 @@ def _wsl_cache_advice(cmd,host_before,*,target_mb=None,bounded=False):
     finally: _cache_advice_lock.release()
 
 
-def _settle_headroom(available, memory_mb, parallel):
+def _settle_headroom(available, memory_mb, parallel, *, floor=None):
     """Near the serial 8 GiB gate, observe delayed Windows page reporting.
 
     No SQLite or Linux reservation is held here. Never treat predicted
@@ -432,7 +432,8 @@ def _settle_headroom(available, memory_mb, parallel):
     from .memory_budget import windows_floor_mb, CACHE_HEADROOM_MB
     if memory_mb != 8192 or parallel != 1:
         return available
-    floor = windows_floor_mb(memory_mb)
+    if floor is None:
+        floor = windows_floor_mb(memory_mb)
     for _ in range(20):
         if available is None or not floor-CACHE_HEADROOM_MB <= available < floor:
             break
@@ -448,12 +449,12 @@ def _quiet_hash(backend, parallel):
     return recent_io_pressure()
 
 
-def _run_lean(cmd, *, input, timeout, guarded_mb, diagnostics):
+def _run_lean(cmd, *, input, timeout, guarded_mb, diagnostics, with_modules=False):
     """One private, bounded synchronization point before any Lean process."""
     options = dict(text=True, encoding="utf-8", errors="replace")
     if guarded_mb is None:
         return subprocess.run(cmd, input=input, capture_output=True, timeout=timeout, **options)
-    from .memory_budget import windows_floor_mb
+    from .memory_budget import post_hash_floor_mb
     # Keep the profile and reservation in the same helper. No files, shell
     # interop, polling of the DB or reuse of an earlier verification.
     # Use binary pipes so Windows never translates LF for Linux's stdin.
@@ -484,10 +485,11 @@ def _run_lean(cmd, *, input, timeout, guarded_mb, diagnostics):
             allowed = False
             answer = None
             if first in (b"POST_HASH\n", b"POST_HASH\r\n"):
-                free = _settle_headroom(windows_available_mb(), guarded_mb, 1)
-                allowed = windows_admission(guarded_mb, free)
+                required = post_hash_floor_mb(guarded_mb, with_modules=with_modules)
+                free = _settle_headroom(windows_available_mb(), guarded_mb, 1, floor=required)
+                allowed = type(free) is int and free >= required and windows_admission(guarded_mb, free)
                 diagnostics.append(dict(stage="post_hash_host", host_available_mb=free,
-                                        required_mb=windows_floor_mb(guarded_mb)))
+                                        required_mb=required))
                 answer = b"RUN\n" if allowed else b"WAIT\n"
                 first = b""
             output, _ = proc.communicate(answer)
@@ -597,11 +599,11 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
     extent = advice[-1].get("target_mb") if discard and advice else None
     if backend=="wsl" and os.environ.get("MATH_HUB_WSL_CACHE_ADVICE")=="1" and (not discard or extent):
         from .memory_budget import steady_advice_mb
-        steady = steady_advice_mb(memory_mb,available,parallel)
+        steady = steady_advice_mb(memory_mb,available,parallel,with_modules=bool(modules))
         extent = max(extent or 0,steady or 0) or None
         discard = extent is not None
     try:
-        proc = _run_lean(cmd, guarded_mb=memory_mb if backend=="wsl" and guarded else None, diagnostics=advice,
+        proc = _run_lean(cmd, with_modules=bool(modules), guarded_mb=memory_mb if backend=="wsl" and guarded else None, diagnostics=advice,
             input=json.dumps({"source": lean_source, "expected": expected, "checker": checker, "timeout": timeout_sec,"modules":list(modules),"cache_namespace":cache_namespace,"memory_mb":memory_mb,"max_parallel":parallel,"discard_profile_cache":discard,"observe_cost":observe,
             "stream_retry":streaming,
             "quiet_hash":_quiet_hash(backend, parallel),**({"advice_mb":extent} if extent else {})}), timeout=timeout_sec * 5 + 180)

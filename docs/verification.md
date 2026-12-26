@@ -2,6 +2,20 @@
 
 The chat service stores research without a local Lean installation. Formal verification is a separate operator task. Keep the verifier serial. Do not grant researchers a terminal, key access, database access or permission to change the trusted environment.
 
+## Host pressure
+
+Serial WSL verification samples Windows memory again after hashing. The 8 GiB
+lane requires 8 GiB available, or 10 GiB with imported modules. Larger lanes
+retain their full budget plus 2 GiB. Insufficient headroom defers the job.
+Under severe disk pressure the scheduler pauses new launches for 30 seconds
+and leaves a probe window. It never terminates the current Lean process.
+
+For a fully attested dependency set, a private temporary directory on Linux
+tmpfs can hold up to 256 MiB of independent copies. Each copy is hashed and
+compared with its signed manifest. Partial trees are discarded. On a miss,
+the regular isolated disk path verifies or rebuilds the modules. Neither the
+shared cache nor the scratch parent is exposed to a proof.
+
 ## Reference environment
 
 The integration check used Ubuntu under WSL2, Lean 4.36.0 and mathlib pinned by `core/src/math_hub/trusted_profile.py`. The verifier checks the full manifest in `trusted_environment.json` before running the candidate and independent checker in separate restricted processes.

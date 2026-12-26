@@ -179,7 +179,15 @@ WARM_FLOOR_MB = 3328
 COLD_GROWTH_MB = 14 * 1024
 
 
-def steady_advice_mb(memory_mb, available_mb, parallel=1):
+def post_hash_floor_mb(memory_mb, *, with_modules=False):
+    """Cached libraries cannot be counted as free RAM for Lean allocations."""
+    validate_memory_tier(memory_mb)
+    if memory_mb < 8192:
+        return windows_floor_mb(memory_mb)
+    return memory_mb + (2048 if with_modules or memory_mb > 8192 else 0)
+
+
+def steady_advice_mb(memory_mb, available_mb, parallel=1, *, with_modules=False):
     """Keep a repeatable range cold rather than expelling every page."""
     validate_memory_tier(memory_mb)
     if (parallel != 1 or memory_mb != 8192 or type(available_mb) is not int
@@ -190,7 +198,9 @@ def steady_advice_mb(memory_mb, available_mb, parallel=1):
     # to authorize a run: both hosts measure again after the full pass.
     margin = max(0, available_mb - serial_host_floor_mb(memory_mb) - HOST_CACHE_PRESSURE_MB)
     projected = max(min(WARM_FLOOR_MB, margin), available_mb-COLD_GROWTH_MB)
-    return max(0,windows_floor_mb(memory_mb)+CACHE_HEADROOM_MB-projected) or None
+    # Retain less profile cache before importing dependency modules.
+    target = post_hash_floor_mb(memory_mb, with_modules=True) if with_modules else windows_floor_mb(memory_mb)
+    return max(0, target + CACHE_HEADROOM_MB - projected) or None
 
 
 def serial_host_floor_mb(memory_mb):

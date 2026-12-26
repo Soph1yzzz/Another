@@ -36,12 +36,12 @@ else:
 """
 
 
-def exchange(monkeypatch, free, tier, mode="ok", timeout=8):
+def exchange(monkeypatch, free, tier, mode="ok", timeout=8, with_modules=False):
     seen = []
     monkeypatch.setattr(verifier, "windows_available_mb", lambda: free)
     result = verifier._run_lean([sys.executable, "-I", "-B", "-c", SCRIPT, mode],
         input=json.dumps(dict(body="a\nb" + "x"*100000, mode=mode)),
-        guarded_mb=tier, timeout=timeout, diagnostics=seen)
+        guarded_mb=tier, timeout=timeout, diagnostics=seen, with_modules=with_modules)
     assert not result.returncode, result.stderr
     if mode == "noisy":
         assert len(result.stderr) == 65536 and result.stderr.endswith("END")
@@ -112,13 +112,26 @@ lean.main()
 @pytest.mark.parametrize("tier", [8192, 12288, 16384])
 def test_post_hash_measurement_not_estimate(monkeypatch, tier):
     monkeypatch.setattr(verifier.time, "sleep", lambda _: None)
-    need = budget.windows_floor_mb(tier)
+    need = budget.post_hash_floor_mb(tier)
     for free in (None, need-1, need):
         out, seen = exchange(monkeypatch, free, tier)
         assert seen == [dict(stage="post_hash_host", host_available_mb=free, required_mb=need)]
         assert out["exit_code"] == (0 if free == need else 127)
         if free != need:
             assert out["unavailable"] and out["resource_kind"] == "ADMISSION_WAIT"
+
+
+@pytest.mark.parametrize("free,imports,admitted", [
+    (7737, True, False), (8426, True, False), (10239, True, False),
+    (10240, True, True), (8191, False, False), (8192, False, True),
+])
+def test_serial_import_reserve(monkeypatch, free, imports, admitted):
+    monkeypatch.setattr(verifier.time, "sleep", lambda _: None)
+    out, seen = exchange(monkeypatch, free, 8192, with_modules=imports)
+    assert seen[0]["required_mb"] == (10240 if imports else 8192)
+    assert (out["exit_code"] == 0) is admitted
+    if not admitted:
+        assert out["resource_kind"] == "ADMISSION_WAIT"
 
 
 def test_early_admission_and_broken_protocol(monkeypatch):
