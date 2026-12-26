@@ -7,7 +7,7 @@ base=Path(__file__).resolve().parent
 def check(prime,third=0,fourth=0):
     with tempfile.TemporaryDirectory(dir=base) as folder:
         root=Path(folder)
-        for name in ('server_gpt_repaired_keyed.mjs','call_trace.mjs'):
+        for name in ('server_gpt_repaired_keyed.mjs','call_trace.mjs', 'backend_pool.mjs'):
             shutil.copy2(base/name,root/name)
         (root/'stdio_gpt.py').write_text(BACKEND,encoding='utf8')
         token=secrets.token_hex(32)

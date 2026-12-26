@@ -14,7 +14,7 @@ def test_idle_probe(family,server,launcher):
     base=Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory(dir=base) as folder:
         d=Path(folder)
-        for f in (server,"call_trace.mjs"):
+        for f in (server,"call_trace.mjs", "backend_pool.mjs"):
             shutil.copy2(base/f,d/f)
         stub=BACKEND.replace("sys.exit(7)", "result=dict(content=[dict(type='text',text='ok')],isError=False)")
         (d/launcher).write_text(stub,encoding="utf8")

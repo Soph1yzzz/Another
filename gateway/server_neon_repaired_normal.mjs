@@ -91,7 +91,7 @@ function createStdioFaultFence() {
 }
 
 // Backend startup may initialize its DB. No worker tools/call has been sent.
-async function openBackend(actor, recoverHandshake=false, timing) {
+async function openBackend(actor, reserveRetry, timing) {
   timing?.("connect_started");
   const pipe=createStdioFaultFence();
   const client = new Client({name:'math-gateway-backend',version:'1.0.0'});
@@ -112,137 +112,24 @@ async function openBackend(actor, recoverHandshake=false, timing) {
   try { await pipe.run(()=>client.connect(child)); }
   catch (error) {
     const lost=closed && !receivedHandshakeMessage && !handshakeTransportError && error?.code===-32000;
+    const retry=reserveRetry(lost); // reserve before a possibly slow close
     await child.close();
-    if (recoverHandshake && lost) return openBackend(actor,false,timing);
+    if (retry) return openBackend(actor,()=>reserveRetry(false),timing);
     throw error;
   }
   timing?.("connect_finished");
-  if (client.getServerVersion()?.version !== HUB_VERSION) { await client.close(); throw new Error("Backend version mismatch"); }
+  if (client.getServerVersion()?.version !== HUB_VERSION) { reserveRetry(false); await client.close(); throw new Error("Backend version mismatch"); }
   try {
     const listed=await pipe.run(()=>client.listTools());
     timing?.("catalog_received");
     const tools=listed.tools.map(t=>({...t,annotations:{...t.annotations,readOnlyHint:readOnly.has(t.name)}}));
     return {client,pipe,tools,digest:catalogDigest(tools),instructions:client.getInstructions()};
-  } catch(e) { await client.close(); throw e; }
+  } catch(e) { reserveRetry(false); await client.close(); throw e; }
 }
-class BackendPool {
-  constructor(actor) { this.actor=actor; this.slots=[]; this.waiters=[]; this.catalog=null; }
-  take() {
-    // Reuse a connected backend before paying for another initialization.
-    const available=s=>!s.busy&&!s.dead;
-    let slot=this.slots.find(s=>available(s)&&s.client) || this.slots.find(available);
-    if (!slot && this.slots.length<poolLimit) {
-      slot={pool:this,busy:false,dead:false,client:null};
-      this.slots.push(slot);
-    }
-    if(slot) slot.busy=true;
-    return slot;
-  }
-  pump() {
-    while(this.waiters.length) {
-      const slot=this.take();
-      if(!slot) return;
-      const w=this.waiters.shift();
-      clearTimeout(w.timer);
-      w.resolve(slot);
-    }
-  }
-  acquire() {
-    const slot=this.take();
-    if(slot) return Promise.resolve(slot);
-    if(this.waiters.length>=queueLimit) { lifecycle.queue_rejected++; return Promise.reject(new PoolBusy("Backend queue full; no tool executed")); }
-    return new Promise((resolve,reject)=>{
-      const w={resolve,reject};
-      w.timer=setTimeout(()=>{
-        const i=this.waiters.indexOf(w);
-        if(i>=0) {this.waiters.splice(i,1);lifecycle.queue_rejected++;reject(new PoolBusy("Backend queue wait expired; no tool executed"));}
-      },queueWaitMs);
-      this.waiters.push(w);
-    });
-  }
-  async retire(slot) {
-    slot.dead=true;
-    if(!slot.retiring) slot.retiring=(async()=>{
-      if(slot.client) await slot.client.close().catch(()=>{});
-      this.slots=this.slots.filter(s=>s!==slot);
-      this.pump();
-    })();
-    await slot.retiring;
-  }
-  release(slot) {
-    if(slot.dead) {void this.retire(slot);return;}
-    slot.idleSince=performance.now();
-    slot.busy=false;
-    this.pump();
-  }
-  async run(fn,expectedDigest=null,freshWrite=false,timing) {
-    timing?.("queue_entered");
-    const slot=await this.acquire();
-    timing?.("slot_acquired");
-    try {
-      // Only probe a reusable idle pipe, before any application request.
-      // Ping has no worker payload and performs no database operation.
-      if(freshWrite && slot.client && performance.now()-slot.idleSince>=5000) {
-        timing?.("idle_probe");
-        try { await slot.pipe.run(()=>slot.client.ping({timeout:2000})); timing?.("probe_complete"); }
-        catch(e) {
-          if(![-32000,-32001].includes(e?.code)) throw e;
-          // Keep exclusive ownership and pool capacity while replacing this
-          // idle pipe. Do not reacquire another possibly stale idle slot.
-          const stale=slot.client;
-          slot.client=null;
-          await stale.close();
-          slot.dead=false;
-        }
-      }
-      if(!slot.client) {
-        const opened=await openBackend(this.actor,this.catalog!==null,timing);
-        Object.assign(slot,opened);
-        lifecycle.backend_started++;
-        // No per-chat auth state is cached here. Backend still authenticates
-        // each call's explicit worker_handle and fences mutations in Python.
-        const invalidate=closed=>{
-          if(slot.dead || slot.client!==opened.client)return;
-          if(closed)lifecycle.backend_closed++;
-          failedBackends.add(this.actor);
-          slot.dead=true;
-          if(!slot.busy)void this.retire(slot);
-        };
-        slot.client.onclose=()=>invalidate(true);
-        opened.pipe.onFault(()=>invalidate(false));
-        if(this.catalog && this.catalog.digest!==slot.digest) throw new Error("Backend catalog mismatch");
-        this.catalog={tools:slot.tools,digest:slot.digest,instructions:slot.instructions};
-      }
-      if(slot.dead || (expectedDigest&&expectedDigest!==slot.digest))throw new Error("Backend unavailable or catalog mismatch");
-      const result=await slot.pipe.run(()=>fn(slot));
-      if(!slot.dead)failedBackends.delete(this.actor);
-      return result;
-    } catch(e) {
-      timing?.("pool_failed");
-      lifecycle.backend_failed++;
-      failedBackends.add(this.actor);
-      // Quarantine the slot synchronously. Capacity stays occupied until
-      // close settles. A timed-out read need not wait for child teardown.
-      timing?.("retire_started");
-      const retiring=this.retire(slot).then(()=>timing?.("retire_finished"));
-      if(!freshWrite && e?.code===-32001) void retiring.catch(()=>{});
-      else await retiring;
-      throw e; // never replay an ambiguous call
-    } finally {this.release(slot);}
-  }
-  async metadata() {
-    if(this.catalog) return this.catalog;
-    if(!this.catalogPromise)this.catalogPromise=this.run(()=>this.catalog).finally(()=>{this.catalogPromise=null;});
-    return this.catalogPromise;
-  }
-  async probe(slot) {
-    if(slot.busy||slot.dead)return;
-    slot.busy=true;
-    try {await slot.pipe.run(()=>slot.client.ping({timeout:2000}));if(!slot.dead)failedBackends.delete(this.actor);}
-    catch(e){failedBackends.add(this.actor);await this.retire(slot);throw e;}
-    finally{this.release(slot);}
-  }
-}
+import {createPoolClass} from './backend_pool.mjs';
+const BackendPool=createPoolClass({
+  openBackend, terminalStdioFaults, lifecycle, failedBackends, PoolBusy, poolLimit, queueLimit, queueWaitMs
+});
 function poolFor(actor) {
   if(!pools.has(actor))pools.set(actor,new BackendPool(actor));
   return pools.get(actor);

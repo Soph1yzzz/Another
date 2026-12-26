@@ -14,7 +14,7 @@ def test_private_trace(family,server,launcher):
     base=Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory(dir=base) as folder:
         d=Path(folder)
-        for f in (server,"call_trace.mjs"):
+        for f in (server,"call_trace.mjs", "backend_pool.mjs"):
             shutil.copy2(base/f,d/f)
         stub=BACKEND.replace("with (root/'writes').open('a') as f: f.write('1')",
             "(root/'ref').write_text(req['params']['_meta']['another/call_ref'])")
