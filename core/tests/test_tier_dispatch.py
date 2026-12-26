@@ -95,7 +95,8 @@ def test_exclusive_tiers_are_never_downgraded(hub, kind, monkeypatch):
     assert calls == [dict(memory_mb=tier, exclusive=True) for tier in (8192, 16384)]
 
 
-def test_full_hash_across_batch_boundaries(tmp_path, monkeypatch):
+@pytest.mark.parametrize("quiet", [False, True])
+def test_full_hash_across_batch_boundaries(tmp_path, monkeypatch, quiet):
     """Every entry, including short final batches, must still be checked."""
     import hashlib
     import json
@@ -118,12 +119,12 @@ def test_full_hash_across_batch_boundaries(tmp_path, monkeypatch):
     (tmp_path / "trusted_environment.json").write_bytes(raw)
     monkeypatch.setattr(lean, "__file__", str(tmp_path / "isolated_lean.py"))
     monkeypatch.setattr(lean, "PROFILE_SHA256", hashlib.sha256(raw).hexdigest())
-    assert lean.verify_profile(tmp_path)[0] == root
+    assert lean.verify_profile(tmp_path, quiet=quiet)[0] == root
     target = root / "258"
     data = target.read_bytes()
     target.write_bytes(b"x" + data[1:])
     with pytest.raises(RuntimeError, match="file mismatch"):
-        lean.verify_profile(tmp_path)
+        lean.verify_profile(tmp_path, quiet=quiet)
 
 
 def test_precheck_wait_report_and_no_evidence(hub, monkeypatch):

@@ -69,3 +69,27 @@ def test_persistent_serial_gap_fallback_still_requires_measured_ram(monkeypatch,
     assert calls == ([] if target == "skip" else [(target, target is not None)])
     if target is None:
         assert result.diagnostics[0]["trigger"] == "retry_profile"
+
+
+def test_heavy_import_limits_readers_before_the_first_pressure_sample(monkeypatch):
+    import json
+    import subprocess
+    monkeypatch.setenv("MATH_HUB_VERIFIER_PARALLEL", "1")
+    monkeypatch.setenv("MATH_HUB_WSL_CACHE_ADVICE", "1")
+    monkeypatch.setattr(v, "_detect_backend", lambda: "wsl")
+    monkeypatch.setattr(v, "windows_available_mb", lambda: 16000)
+    monkeypatch.setattr(io_pressure, "recent_io_pressure", lambda: False)
+    sent = []
+    def run(cmd, **kw):
+        sent.append((kw["guarded_mb"], json.loads(kw["input"])["quiet_hash"]))
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(dict(
+            exit_code=0, stdout="", stderr="", toolchain_version="fixture")), "")
+    monkeypatch.setattr(v, "_run_lean", run)
+    for modules in ([], [{"name": "HubDep_" + "a"*64}]):
+        v._lean_runner_once("theorem t : True := trivial", "t", formal_statement="theorem t : True",
+                            memory_mb=8192, modules=modules)
+    assert sent == [(8192, False), (8192, True)]
+    assert not v._quiet_hash("wsl", 2, heavy_import=True)
+    assert not v._quiet_hash("linux", 1, heavy_import=True)
+    monkeypatch.setattr(io_pressure, "recent_io_pressure", lambda: True)
+    assert v._quiet_hash("wsl", 1)

@@ -444,11 +444,13 @@ def _settle_headroom(available, memory_mb, parallel, *, floor=None):
     return available
 
 
-def _quiet_hash(backend, parallel):
+def _quiet_hash(backend, parallel, *, heavy_import=False):
     if backend != "wsl" or parallel != 1:
         return False
     from .io_pressure import recent_io_pressure
-    return recent_io_pressure()
+    # A cold scan can saturate storage before the next host sample.
+    # Limit read concurrency from the first file on large imports.
+    return heavy_import or recent_io_pressure()
 
 
 def _run_lean(cmd, *, input, timeout, guarded_mb, diagnostics, with_modules=False):
@@ -615,7 +617,8 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
         proc = _run_lean(cmd, with_modules=bool(modules), guarded_mb=memory_mb if backend=="wsl" and guarded else None, diagnostics=advice,
             input=json.dumps({"source": lean_source, "expected": expected, "checker": checker, "timeout": timeout_sec,"modules":list(modules),"cache_namespace":cache_namespace,"memory_mb":memory_mb,"max_parallel":parallel,"discard_profile_cache":discard,"observe_cost":observe,
             "stream_retry":streaming,
-            "quiet_hash":_quiet_hash(backend, parallel),**({"advice_mb":extent} if extent else {})}), timeout=timeout_sec * 5 + 180)
+            "quiet_hash":_quiet_hash(backend, parallel, heavy_import=bool(modules) and memory_mb >= 8192),
+            **({"advice_mb":extent} if extent else {})}), timeout=timeout_sec * 5 + 180)
         if proc.returncode:
             return LeanRunResult(127, "", proc.stderr or "Sandbox failure", "unavailable", unavailable=True, diagnostics=advice+[{"stage":"sandbox", "exit_code":proc.returncode}])
         record = json.loads(proc.stdout)

@@ -45,4 +45,6 @@ The existing limit of 120 waits still applies. Under persistent pressure, formal
 
 ## Full profile reads
 
+Serial WSL jobs of 8192 MiB and above with trusted module imports use a single profile reader from the start of the scan, even if the last disk sample was quiet. Other serial WSL jobs retain the existing pressure signal. This caps concurrent reads and can increase latency. It cannot prevent a controller reset.
+
 Each reader handles groups of at most 16 adjacent small files totaling at most 256 KiB per group. Larger files are handled individually. Every file is hashed again, including the final partial group. After a serial run, when cache advice is enabled and Windows reports 2048 to 3071 MiB available, the worker requests only enough local profile page release to target 3584 MiB. Critical pressure below 2048 MiB retains emergency reclamation. Check actual host measurements and profile read volume before drawing conclusions about speed.
