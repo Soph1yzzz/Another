@@ -228,6 +228,8 @@ def _observe_attempt(db, kind, ref, ready, started, tick, memory, result, retry)
         # Explicit allowlist: no source, raw error or identity in diagnostics.
         row["stream_retry"] = any(x.get("stream_retry") is True for x in stages)
         row["quiet_hash"] = any(x.get("quiet_hash") is True for x in stages)
+        if any(x.get("stage") == "dependency_scratch" and x.get("storage") == "tmpfs" for x in stages):
+            row["dependency_tmpfs"] = True
         for event in ("hit", "capacity", "recovered", "write_unavailable"):
             count = sum(x.get("stage") == "trusted_module_cache_" + event for x in stages)
             if count:
@@ -240,7 +242,7 @@ def _observe_attempt(db, kind, ref, ready, started, tick, memory, result, retry)
                 row["placement"]=stage["reason"]
                 row["age_ms"]=stage["age_ms"]
             if stage.get("stage")=="wsl_cache_advice" and stage.get("trigger") in (
-                    "admission_gap","retry_gap","pre_run","post_run"):
+                    "admission_gap","retry_gap","retry_profile","pre_run","post_run"):
                 row["advice_trigger"]=stage["trigger"]
             if stage.get("stage") in ("host_admission","wsl_cache_advice","admission"):
                 for field in ("host_available_mb","required_mb","guest_available_mb","host_available_before_mb",
@@ -426,14 +428,14 @@ def _wsl_cache_advice(cmd,host_before,*,target_mb=None,bounded=False):
 def _settle_headroom(available, memory_mb, parallel, *, floor=None):
     """Near the serial 8 GiB gate, observe delayed Windows page reporting.
 
-    No SQLite or Linux reservation is held here. Never treat predicted
-    cache release as free RAM. Stop on a missing sample or renewed pressure.
+    Before launch no reservation is held. After hashing the helper retains
+    its reservation during this bounded wait. Only measured RAM counts.
     """
-    from .memory_budget import windows_floor_mb, CACHE_HEADROOM_MB
+    from .memory_budget import serial_host_floor_mb, CACHE_HEADROOM_MB
     if memory_mb != 8192 or parallel != 1:
         return available
     if floor is None:
-        floor = windows_floor_mb(memory_mb)
+        floor = serial_host_floor_mb(memory_mb)
     for _ in range(20):
         if available is None or not floor-CACHE_HEADROOM_MB <= available < floor:
             break
@@ -555,15 +557,22 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
                 required = STREAM_FLOOR_MB
                 discard = True
         if guarded and (available is None or available < required):
-            # Defer distant probes without touching the next job's pages.
-            target = bounded_reclaim_mb(memory_mb, available)
-            trigger = "admission_gap" if target is not None else "retry_gap"
-            if target is None:
-                from .memory_budget import retry_reclaim_mb
-                target = retry_reclaim_mb(memory_mb, available, prior_waits)
             if os.environ.get("MATH_HUB_WSL_CACHE_ADVICE") == "1":
-                if target:
-                    advice.append(dict(_wsl_cache_advice(cmd, available, target_mb=target, bounded=True),trigger=trigger))
+                from .memory_budget import retry_reclaim_mb
+                target = bounded_reclaim_mb(memory_mb, available)
+                retry = None if target else retry_reclaim_mb(memory_mb, available, prior_waits)
+                # On persistent waits a small probe can keep touching the same
+                # cold pages, or the shortfall can exceed the retry range.
+                # Give the larger bounded plan a chance first. It can also
+                # stall indefinitely if the guest cannot keep its warm floor.
+                if (memory_mb == 8192 and prior_waits >= 4 and prior_waits % 4 == 0
+                        and available is not None and available > 0
+                        and (retry is None or prior_waits >= 8)):
+                    advice.append(dict(_wsl_cache_advice(cmd, available), trigger="retry_profile"))
+                elif target or retry:
+                    advice.append(dict(_wsl_cache_advice(cmd, available, target_mb=target or retry,
+                                                        bounded=True),
+                                       trigger="admission_gap" if target else "retry_gap"))
                 if advice:
                     available = windows_available_mb()
             discard = False
@@ -739,6 +748,9 @@ def _record_verification_attempt(job_dict, run_result, budget, memory_mb, histor
     # Repeated resource deferrals are compressed, not proof attempts.
     if admission:
         entry["admission_waits"]=1
+        # Only a completed scan should yield its place in the ready queue.
+        if any(s.get("stage") == "post_hash_host" for s in run_result.diagnostics):
+            entry["post_hash_wait"] = True
         if history and history[-1].get("resource_kind")=="ADMISSION_WAIT":
             entry["admission_waits"]+=history.pop().get("admission_waits",0)
     history.append(entry)
@@ -853,10 +865,14 @@ class TrustedLeanVerifier:
                 -- older ready work. Retry backoff and exact pins stay hard gates.
                 -- Bound the burst penalty to five minutes. Never reject or
                 -- delete another researcher's work to make space.
-                -- ready_at is only a not-before gate. Preserve age on deferral.
-                -- After a real timeout yield to work already waiting, for
-                -- at most 30 seconds of rank. Admission waits keep their age.
-                ORDER BY CASE WHEN r.next_attempt>0 AND json_extract(
+                -- A deferred full scan yields to already waiting peers.
+                -- A cheap admission probe keeps its age. A real timeout
+                -- yields at most 30 seconds. The ready_at gate still applies.
+                ORDER BY CASE WHEN json_extract(
+                             CASE WHEN json_valid(r.diagnostics_json) THEN r.diagnostics_json ELSE '[]' END,
+                             '$[#-1].post_hash_wait')=1
+                         THEN julianday(r.ready_at)
+                         WHEN r.next_attempt>0 AND json_extract(
                              CASE WHEN json_valid(r.diagnostics_json) THEN r.diagnostics_json ELSE '[]' END,
                              '$[#-1].timed_out')=1
                          THEN min(julianday(j.created_at)+30.0/86400,julianday(r.ready_at))

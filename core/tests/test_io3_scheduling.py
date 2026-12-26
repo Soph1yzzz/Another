@@ -52,11 +52,13 @@ def test_diagnostics(tmp_path,monkeypatch):
     monkeypatch.setattr(v,"__file__",str(tmp_path/"src/math_hub/verifier.py"))
     db=SimpleNamespace(db_path=tmp_path/"data/research_hub.db")
     res=run("MEMORY_LIMIT")
-    res.diagnostics=[{"mode":"full_hash","profile_wall_seconds":1.2,"peak_tree_rss_kib":1024}]
+    res.diagnostics=[{"mode":"full_hash","profile_wall_seconds":1.2,"peak_tree_rss_kib":1024},
+                     {"stage":"dependency_scratch","storage":"tmpfs","path":"private-path"}]
     v._observe_attempt(db,"verify","private-id",1,2,time.monotonic(),4096,res,"memory")
     record=next((tmp_path/"data/diagnostics/lean").glob("*.jsonl")).read_text()
-    assert "private-id" not in record
+    assert "private-id" not in record and "private-path" not in record
     row=json.loads(record)
+    assert row["dependency_tmpfs"] is True
     assert (row["retry"],row["hash_ms"],row["ready_to_start_ms"])==("memory",1200,1000)
 
 def test_admission_respects_selected_tier(hub,monkeypatch):

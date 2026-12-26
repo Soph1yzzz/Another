@@ -138,3 +138,42 @@ def test_precheck_wait_report_and_no_evidence(hub, monkeypatch):
     assert not er.lane_pending(hub.db, "precheck", "normal", None)
     with hub.db.read_tx() as conn:
         assert conn.execute("SELECT count(*) FROM verification_evidence").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("post_hash", [False, True])
+def test_expensive_wait_yields_to_another_ready_job_only_after_hash(hub, monkeypatch, post_hash):
+    from datetime import datetime, timedelta, timezone
+    import json
+
+    first, peer = [hub.request_verification(**submit(hub, n))["job_id"] for n in (91, 92)]
+    small = hub.request_verification(**candidate(hub, 93))["job_id"]
+    now = datetime.now(timezone.utc)
+    with hub.db.write_tx() as conn:
+        for job, age in ((first, 120), (peer, 60), (small, 30)):
+            conn.execute("UPDATE verification_jobs SET created_at=? WHERE job_id=?",
+                         ((now-timedelta(minutes=age)).isoformat(), job))
+
+    calls = []
+    def runner(*args, **kw):
+        calls.append(kw.get("memory_mb", 4096))
+        if len(calls) != 1:
+            return run()
+        result = run("ADMISSION_WAIT")
+        result.diagnostics = [dict(stage="post_hash_host" if post_hash else "host_admission",
+                                   host_available_mb=9000, required_mb=10240)]
+        return result
+
+    monkeypatch.setattr(verifier, "_lean_runner_once", runner)
+    worker = verifier.TrustedLeanVerifier(hub.db, secret=b"test")
+    assert worker.process_next_job()["reason"] == "RESOURCE_ADMISSION"
+    assert worker.process_next_job(tier_ceiling=4096)["job_id"] == small
+    assert not hub.read_verification(job_id=first)["evidence"]
+    with hub.db.write_tx() as conn:
+        state = conn.execute("SELECT * FROM verification_retry_state WHERE job_id=?", (first,)).fetchone()
+        assert state["next_attempt"] == 0
+        assert json.loads(state["diagnostics_json"])[-1]["admission_waits"] == 1
+        conn.execute("UPDATE verification_retry_state SET ready_at=? WHERE job_id=?",
+                     ((now-timedelta(seconds=1)).isoformat(), first))
+    order = [worker.process_next_job()["job_id"] for _ in range(2)]
+    assert order == ([peer, first] if post_hash else [first, peer])
+    assert calls == [8192, 4096, 8192, 8192]

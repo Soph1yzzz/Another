@@ -158,18 +158,18 @@ def test_real_gate_then_budgeted_pass(monkeypatch):
 def test_short_wait_stops_on_recovery_or_drop(monkeypatch):
     delays=[]
     monkeypatch.setattr(v.time,"sleep",delays.append)
-    vals=iter([6077,6145,5500,None])
+    vals=iter([10173,10241,9596,None])
     monkeypatch.setattr(v,"windows_available_mb",lambda:next(vals))
-    assert v._settle_headroom(5911,8192,1)==6145
+    assert v._settle_headroom(10007,8192,1)==10241
     assert len(delays)==2
-    assert v._settle_headroom(5911,8192,1)==5500
-    assert v._settle_headroom(5911,8192,1) is None
-    assert v._settle_headroom(5911,8192,2)==5911
-    assert v._settle_headroom(5911,4096,1)==5911
-    assert v._settle_headroom(5911,12288,1)==5911
-    assert v._settle_headroom(5620,8192,1)==5620
+    assert v._settle_headroom(10007,8192,1)==9596
+    assert v._settle_headroom(10007,8192,1) is None
+    assert v._settle_headroom(10007,8192,2)==10007
+    assert v._settle_headroom(10007,4096,1)==10007
+    assert v._settle_headroom(10007,12288,1)==10007
+    assert v._settle_headroom(9716,8192,1)==9716
     assert len(delays)==4
     delays.clear()
-    monkeypatch.setattr(v,"windows_available_mb",lambda:5900)
-    assert v._settle_headroom(5900,8192,1)==5900
+    monkeypatch.setattr(v,"windows_available_mb",lambda:9996)
+    assert v._settle_headroom(9996,8192,1)==9996
     assert sum(delays)==5

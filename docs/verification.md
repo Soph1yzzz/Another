@@ -14,7 +14,9 @@ For a fully attested dependency set, a private temporary directory on Linux
 tmpfs can hold up to 256 MiB of independent copies. Each copy is hashed and
 compared with its signed manifest. Partial trees are discarded. On a miss,
 the regular isolated disk path verifies or rebuilds the modules. Neither the
-shared cache nor the scratch parent is exposed to a proof.
+shared cache nor the scratch parent is exposed to a proof. The local attempt
+log records `dependency_tmpfs=true` only when the private copy succeeded.
+This diagnostic contains no paths or proof content and cannot authorize a run.
 
 ## Reference environment
 
