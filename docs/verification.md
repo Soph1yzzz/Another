@@ -46,3 +46,12 @@ Lean checks the formal target. Alignment review checks that the target expresses
 Use `get_research_identity` with `check_dependencies` before proposing a long chain. There is no separate 96-level cutoff. The whole graph must fit within 4,096 nodes including the candidate and 32,768 edges. The reported maximum depth follows from the node limit. Individual operations also have work budgets. Exhaustion never counts as a successful check.
 
 `STALE_PINS` reports historical references and up to 16 parent edges. Review the affected sources and obtain fresh reviews for changed bindings. Preflight never rewrites references, reserves revisions or certifies a claim. A successful read only covers the submitted dependencies at that instant.
+
+### Planning revisions before formal submission
+
+When dependencies are stale, read `dependency_check.repair_plan` during preflight or `repair_plan` on `get_lane_target` and `get_finalization_target`. A plan is advisory. It stays outside the reviewed target and its hash. A matching target hash does not establish that the plan is still current.
+
+1. Start with layer 1. Compare the pinned and current revisions, proof texts, assumptions and scope. Coordinate with the authors. A current revision can still be unsuitable. Stop on any unresolved conflict.
+2. Review all direct dependencies. Each step shows up to four examples each for `compare` and `waits_for`, with total counts. A null source is a proposal. For an existing artifact use `get_lane_target` with `repair_offset` set to `next_offset` for the next 16 items. Restart from zero after any change.
+3. Use the normal revision and artifact workflow for approved changes, checking the expected version. Never overwrite original evidence. Recheck from the root after each change. An obsolete revision may be replaced by a different graph, so its hidden descendants are excluded unless another unchanged route reaches them.
+4. Obtain fresh independent reviews for revised bindings. Recheck the entire source before formal submission. Absence of a plan alone grants no approval.

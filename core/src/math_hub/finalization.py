@@ -83,12 +83,12 @@ def _lane_negative(conn,cid,artifact_id,archive_id=None):
             return True
     return False
 
-def _source(svc,conn,archive_id,*,full_attachments=True,budget=None):
+def _source(svc,conn,archive_id,*,full_attachments=True,budget=None,pin_stats=None):
     a=_one(conn, """SELECT archive_id,status,problem_id,claim_id,artifact_id,target_hash,review_id
         FROM research_archives INDEXED BY idx_archive_source_refs WHERE archive_id=?""", (archive_id,))
     if a["status"]!="ARCHIVED_CANDIDATE_NOT_CERTIFIED": raise ConflictError("Not a proof candidate archive")
     _require_human_clear(conn,a["claim_id"])
-    t,h=research_cycle._target(svc,conn,a["claim_id"],a["artifact_id"],full_attachments=full_attachments,budget=budget)
+    t,h=research_cycle._target(svc,conn,a["claim_id"],a["artifact_id"],full_attachments=full_attachments,budget=budget,pin_stats=pin_stats)
     if h!=a["target_hash"]: raise ConflictError("Source archive is stale; fresh Lane required")
     adversarial.require_candidate(t,"PROOF_CANDIDATE")
     r=_one(conn,"SELECT * FROM lane_reviews WHERE review_id=?",(a["review_id"],))
@@ -592,8 +592,11 @@ def _archive_status(svc,conn,archive_id,detail=False,*,advisory=False,scheduler=
     # legacy cache is deliberately not reused; never share authority across archives.
     trusted_cache=_Evaluation()
     try:
-        a,t,h,r,authors,rh=_source(svc,conn,archive_id,full_attachments=not advisory,budget=trusted_cache)
+        stats = {} if detail and not advisory else None
+        a,t,h,r,authors,rh=_source(svc,conn,archive_id,full_attachments=not advisory,budget=trusted_cache,pin_stats=stats)
         result={"archive_id":archive_id,"problem_id":a["problem_id"],"target_hash":h,"review_hash":rh}
+        if stats and "repair_plan" in stats:
+            result["repair_plan"] = stats["repair_plan"]
         if scheduler:
             result["source_authors"] = sorted(authors)
         if "adversarial_audit" in t:

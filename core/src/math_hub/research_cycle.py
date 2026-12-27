@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from .db import canonical_json, sha256_text, utc_now
 from .models import ConflictError, NotFoundError, PermissionBoundaryError
+from .trust_provenance import MAX_DEPENDENCY_NODES
 from .worker_identity import review_relationship
 from . import research_governance as governance
 from . import lane_reads as _lane_reads
@@ -24,7 +25,7 @@ from .snapshot_reads import (
 )
 
 
-def _target(svc, conn, claim_id, artifact_id, *, full_attachments=True,budget=None,revision_cache=None):
+def _target(svc, conn, claim_id, artifact_id, *, full_attachments=True,budget=None,revision_cache=None,pin_stats=None,repair_offset=0):
     c = _row(conn, "SELECT * FROM claims WHERE claim_id=?", (claim_id,))
     a = _row(conn, "SELECT * FROM artifacts WHERE artifact_id=?", (artifact_id,))
     if c is None or a is None:
@@ -38,8 +39,12 @@ def _target(svc, conn, claim_id, artifact_id, *, full_attachments=True,budget=No
     p = _row(conn, "SELECT * FROM problems WHERE problem_id=?", (c["problem_id"],))
     rev = _row(conn, "SELECT actor_id FROM claim_revisions WHERE claim_id=? AND version=?", (claim_id,c["version"]))
     author = rev["actor_id"] if rev else c["actor_id"]
-    dep = svc._dependency_snapshot(conn, claim_id, c["problem_id"],budget=budget,
-                                   **({"revision_cache":revision_cache} if revision_cache is not None else {}))
+    options = {}
+    if pin_stats is not None:
+        options.update(stats=pin_stats, repair_offset=repair_offset)
+    if revision_cache is not None:
+        options["revision_cache"] = revision_cache
+    dep = svc._dependency_snapshot(conn, claim_id, c["problem_id"], budget=budget, **options)
     b = _row(conn, "SELECT * FROM branches WHERE branch_id=?", (c["branch_id"],)) if c["branch_id"] else None
     # Bind immutable mathematical content, not transient verification or progress state.
     target = {"problem": {k:p[k] for k in ("problem_id","version","title","source_ref","original_statement","scope","goal","assumptions_json","allowed_axioms_json")},
@@ -77,13 +82,18 @@ def compact_artifact_content(value):
         for v in value: compact_artifact_content(v)
 
 
-def get_lane_target(svc, claim_id, artifact_id, compact_content=False):
+def get_lane_target(svc, claim_id, artifact_id, compact_content=False, repair_offset=0):
+    if type(repair_offset) is not int or not 0 <= repair_offset < MAX_DEPENDENCY_NODES:
+        raise ValueError("Invalid repair_offset")
     if not isinstance(compact_content, bool):
         raise ValueError("compact_content must be a boolean")
     with svc.db.read_tx() as conn:
-        target, h = _target(svc,conn,claim_id,artifact_id)
+        stats = {}
+        target, h = _target(svc,conn,claim_id,artifact_id,pin_stats=stats,repair_offset=repair_offset)
         if compact_content: compact_artifact_content(target)
-        return {"target_hash":h, "target":target, "required_checks":list(CHECKS)+(list(adversarial.AUDIT_CHECKS) if "adversarial_audit" in target else [])}
+        # Live diagnostics must never enter the immutable Lane binding.
+        return {**({"repair_plan":stats["repair_plan"]} if "repair_plan" in stats else {}),
+                "target_hash":h, "target":target, "required_checks":list(CHECKS)+(list(adversarial.AUDIT_CHECKS) if "adversarial_audit" in target else [])}
 
 def record_lane_review(svc, *, claim_id, artifact_id, expected_target_hash, verdict, checks, actor_id, session_id, methods=None):
     if verdict not in ("ALIGNED","STALLED","MISALIGNED"):

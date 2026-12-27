@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .models import MathResultKind
+from .trust_provenance import MAX_DEPENDENCY_NODES
 from . import (
     adversarial, another, attachments, collaboration, discovery,
     finalization, novelty, research_cycle, team, uploads,
@@ -489,6 +490,9 @@ for tool in TOOLS:
 import copy
 V4_TOOLS=copy.deepcopy(TOOLS)
 _v4_properties={t["name"]:t["inputSchema"]["properties"] for t in V4_TOOLS}
+_v4_properties["get_lane_target"]["repair_offset"]={
+    "type":"integer","minimum":0,"maximum":MAX_DEPENDENCY_NODES-1,
+    "description":"Page a read-only stale pin repair plan (16 sources at a time). Start with layer 1. Recheck after edits. Never auto-repin."}
 _commit_schema = next(t["inputSchema"] for t in V4_TOOLS if t["name"] == "commit_result")
 _commit_schema["required"].append("idempotency_key")
 _commit_schema["properties"]["idempotency_key"].update(
@@ -508,7 +512,7 @@ _v4_properties["get_research_identity"]["check_dependencies"]={
     "type":["object","null"],"additionalProperties":False,
     "properties":{"problem_id":{"type":"string"},"dependencies":{"type":"array","items":S,"maxItems":1024}},
     "required":["problem_id","dependencies"],
-    "description":"Read-only dependency preflight. STALE_PINS identifies historical pins that block formal submission. Review changes before revising. Never auto-repin. No claim created."}
+    "description":"Read-only dependency preflight. STALE_PINS identifies historical pins that block formal submission. Review repair_plan from layer 1 before revising. Never auto-repin. No claim created."}
 _v4_properties["get_research_identity"]["write_receipt_key"]={
     "type":["string","null"],"minLength":1,"maxLength":128,
     "description":"Read your committed commit_result or propose_claim receipt by original key. UNKNOWN is inconclusive. No blind retry. Only recover_write with the preserved original request can resolve it.",

@@ -8,6 +8,45 @@ from .models import ConflictError, NotFoundError
 from .snapshot_reads import row as _row
 
 
+def _pin_plan(root, order, children, stale, offset):
+    """Plan only the visible side of an obsolete edge. A replacement can
+    have entirely different dependencies. Never plan edits inside that old
+    subtree unless it is also reached through an unchanged path.
+    """
+    # The validated snapshot is in DFS exit order, including shared nodes once.
+    order.append(root)
+    visible = {root}
+    for parent in reversed(order):
+        if parent in visible:
+            visible.update(c for c in children.get(parent, ()) if c not in stale)
+
+    layers = {}
+    steps = []
+    for parent in order:
+        if parent not in visible:
+            continue
+        refs = sorted(children.get(parent, ()))
+        old = [c for c in refs if c in stale]
+        waiting = [c for c in refs if c in layers]
+        if not old and not waiting:
+            continue
+        layer = 1 + max((layers[c] for c in waiting), default=0)
+        layers[parent] = layer
+        steps.append(dict(
+            source=parent, layer=layer, waits_for_count=len(waiting), waits_for=waiting[:4],
+            compare_count=len(old), compare=[dict(pinned=c, current=stale[c]) for c in old[:4]]))
+    steps.sort(key=lambda step: (step["layer"], step["source"] or ""))
+    end = offset + 16
+    return dict(
+        status="STALE_PINS", advisory_only=True, affected_count=len(steps),
+        layer_count=layers[root], first_layer_count=sum(s["layer"] == 1 for s in steps),
+        steps=steps[offset:end], offset=offset, next_offset=end if end < len(steps) else None,
+        instruction="Compare exact revisions and proof scope first. Work from layer 1. "
+                    "Null source denotes a proposal. Up to four examples per list. "
+                    "Recheck the entire graph after each change. Preserve history and obtain "
+                    "fresh independent reviews for revised targets before formal submission.")
+
+
 class ClaimDependencies:
     @staticmethod
     def _legacy_version(conn, base, child, problem_id, history):
@@ -53,7 +92,7 @@ class ClaimDependencies:
 
     def _walk_dependencies(
         self, conn, claim_id, problem_id, *, budget, proposed, revision_cache,
-        stats, max_depth, MAX_DEPENDENCY_EDGES, MAX_DEPENDENCY_NODES,
+        stats, max_depth, MAX_DEPENDENCY_EDGES, MAX_DEPENDENCY_NODES, repair_offset=0,
     ) -> dict[str, Any]:
         # Only callers with a tighter, explicit evaluation budget limit depth.
         limit_depth = max_depth < MAX_DEPENDENCY_NODES - 1
@@ -63,6 +102,8 @@ class ClaimDependencies:
         longest_child = {}
         history={}
         edges = 0
+        children_by_pin = {} if stats is not None else None
+        root_pin = None
         stale = {}
         stale_edges = []
         stale_count = 0
@@ -139,6 +180,15 @@ class ClaimDependencies:
                 if edges > MAX_DEPENDENCY_EDGES + int(proposed is None):
                     raise ConflictError("Dependency edge budget exceeded")
                 cid, row, rev = load(ref, parent, base)
+                if children_by_pin is not None:
+                    # Include memo hits so a shared edge cannot disappear from the plan.
+                    version = rev["version"] if rev is not None else snapshot[cid]["version"]
+                    child_pin = f"{cid}@{version}"
+                    if base is None and proposed is None:
+                        root_pin = child_pin
+                    else:
+                        parent_pin = f"{base[0]}@{base[1]}" if base else None
+                        children_by_pin.setdefault(parent_pin, set()).add(child_pin)
                 # The same stale revision may be pinned by several parents.
                 # Report a bounded sample, including edges that hit the memo.
                 if stats is not None and cid in stale:
@@ -171,6 +221,10 @@ class ClaimDependencies:
                 longest_child[frame[2][0] if frame[2] is not None else None] = cid
             stack[-1]=(*frame[:4],longest)
         if stats is not None:
+            if stale:
+                order = [f"{cid}@{pin['version']}" for cid, pin in snapshot.items()]
+                changed = {f"{cid}@{v}": f"{cid}@{current}" for cid,(v,current) in stale.items()}
+                stats["repair_plan"] = _pin_plan(root_pin, order, children_by_pin, changed, repair_offset)
             path=[]
             current=claim_id
             while current in longest_child:

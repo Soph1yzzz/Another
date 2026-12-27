@@ -1161,7 +1161,7 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
                 uploads.consume(conn,upload_id,artifact_id)
             return dict(resp, recovery_status="CREATED") if _recover else resp
 
-    def _dependency_snapshot(self, conn, claim_id: str | None, problem_id: str, *, budget=None, proposed=None, revision_cache=None, stats=None) -> dict[str, Any]:
+    def _dependency_snapshot(self, conn, claim_id: str | None, problem_id: str, *, budget=None, proposed=None, revision_cache=None, stats=None, repair_offset=0) -> dict[str, Any]:
         # Bound path length independently of traversal order or memo hits.
         max_depth=min(MAX_DEPENDENCY_DEPTH,getattr(budget,"max_depth",MAX_DEPENDENCY_DEPTH))
         from .trust_provenance import MAX_DEPENDENCY_EDGES, MAX_DEPENDENCY_NODES
@@ -1169,7 +1169,7 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
             raise ValueError("Expected claim ID")
         return self._walk_dependencies(
             conn, claim_id, problem_id, budget=budget, proposed=proposed,
-            revision_cache=revision_cache, stats=stats, max_depth=max_depth,
+            revision_cache=revision_cache, stats=stats, max_depth=max_depth, repair_offset=repair_offset,
             MAX_DEPENDENCY_EDGES=MAX_DEPENDENCY_EDGES,
             MAX_DEPENDENCY_NODES=MAX_DEPENDENCY_NODES,
         )
