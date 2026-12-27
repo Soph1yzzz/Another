@@ -123,12 +123,13 @@ def test_post_hash_measurement_not_estimate(monkeypatch, tier):
 
 @pytest.mark.parametrize("free,imports,admitted", [
     (7737, True, False), (8426, True, False), (10239, True, False),
-    (10240, True, True), (8191, False, False), (8192, False, True),
+    (10240, True, True), (8191, False, False), (8192, False, False),
+    (8375, False, False), (10239, False, False), (10240, False, True),
 ])
 def test_serial_import_reserve(monkeypatch, free, imports, admitted):
     monkeypatch.setattr(verifier.time, "sleep", lambda _: None)
     out, seen = exchange(monkeypatch, free, 8192, with_modules=imports)
-    assert seen[0]["required_mb"] == (10240 if imports else 8192)
+    assert seen[0]["required_mb"] == 10240
     assert (out["exit_code"] == 0) is admitted
     if not admitted:
         assert out["resource_kind"] == "ADMISSION_WAIT"
@@ -183,9 +184,9 @@ def test_cache_hint_cannot_bound_digest(tmp_path, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(lean.os, "fstat", lambda *_: pytest.fail("duplicate size query"))
             assert lean.digest(path, size_hint=1) == hashlib.sha256(body).hexdigest()
-    sizes = [budget.steady_advice_mb(8192, free) or 0 for free in range(10240, 23040, 128)]
+    sizes = [budget.steady_advice_mb(8192, free) or 0 for free in range(10240, 23041, 128)]
     assert sizes == sorted(sizes, reverse=True)
-    assert sizes[0] == 6656 and sizes[-1] == 0
+    assert sizes[0] == 8704 and sizes[-1] == 0
 
 
 @pytest.mark.parametrize("after_hash",[5000, None])

@@ -12,6 +12,10 @@ _latest={}
 _pause_until=0
 _next_probe=0
 _next_stall_probe=0
+_stable_samples=0
+_STALL_CYCLE=105
+_STALL_PROBE_WINDOW=15
+_recovery_lock=threading.RLock()
 _heavy_after=0
 
 
@@ -65,23 +69,54 @@ def recent_io_pressure():
 
 
 def disk_busy():
-    return time.monotonic() < _pause_until
+    with _recovery_lock:
+        now = time.monotonic()
+        if now < _pause_until:
+            return True
+        if not _next_stall_probe or _stable_samples >= 3:
+            return False
+        # Repeat the bounded probe even if sampling stops entirely.
+        return (now - _next_stall_probe) % _STALL_CYCLE >= _STALL_PROBE_WINDOW
+
+
+def defer_after_stall():
+    """Wait at least 30s and for three good samples, with a probe at 90s."""
+    global _stable_samples, _pause_until, _next_probe, _next_stall_probe
+    with _recovery_lock:
+        now = time.monotonic()
+        _stable_samples = 0
+        _pause_until = now + 30
+        _next_probe = _next_stall_probe = now + _STALL_CYCLE - _STALL_PROBE_WINDOW
 
 
 def _record(row):
-    global _latest, _pause_until, _next_probe, _next_stall_probe
+    with _recovery_lock:
+        _record_sample(row)
+
+
+def _record_sample(row):
+    global _latest, _pause_until, _next_probe, _stable_samples, _next_stall_probe
     now=time.monotonic()
     def busy(x):
         return x.get("queue",0)>=8 or max(x.get("read_ms",0),x.get("write_ms",0))>=100
+    # After a severe stall, require three sampling intervals of recovery.
+    # Bound the extension to keep a probe window even on a busy host.
     # Ordinary pressure needs two samples and allows a probe every 15s.
     # A single second-scale stall can hide subsequent samples. Back off
     # new stages, without interrupting any job or changing its proof verdict.
-    if (row.get("queue", 0) >= 32 or
-            max(row.get("read_ms", 0), row.get("write_ms", 0)) >= 1000):
-        if now >= _next_stall_probe:
-            _pause_until = now + 30
-            _next_probe = _next_stall_probe = now + 45
-    elif busy(row) and busy(_latest) and now>=_next_probe:
+    severe = (row.get("queue", 0) >= 32 or
+              max(row.get("read_ms", 0), row.get("write_ms", 0)) >= 1000)
+    # Once recovered, even an intervening missing or busy sample must not
+    # attach the next severe event to the previous probe deadline.
+    recovered = bool(_next_stall_probe and _stable_samples >= 3 and now >= _pause_until)
+    if recovered:
+        _next_stall_probe = _next_probe = 0
+    if _next_stall_probe:
+        sampled = "queue" in row and (row["queue"] == 0 or "read_ms" in row or "write_ms" in row)
+        _stable_samples = min(3, _stable_samples + 1) if sampled and not busy(row) else 0
+    elif severe:
+        defer_after_stall()
+    elif busy(row) and (recovered or busy(_latest)) and now>=_next_probe:
         _pause_until=now+6
         _next_probe=now+15
     _latest=row
@@ -111,7 +146,9 @@ def _monitor(stop,folder):
                 fields[key]=ptr
         pdh.PdhCollectQueryData(query)
         while not stop.wait(3):
-            if pdh.PdhCollectQueryData(query):continue
+            if pdh.PdhCollectQueryData(query):
+                _record({})  # Interrupted samples break a healthy streak.
+                continue
             row={"at_ms":time.time_ns()//1000000,"available_mb":windows_available_mb()}
             for key,ptr in fields.items():
                 v=Val()

@@ -610,14 +610,17 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
     extent = advice[-1].get("target_mb") if discard and advice else None
     if backend=="wsl" and os.environ.get("MATH_HUB_WSL_CACHE_ADVICE")=="1" and (not discard or extent):
         from .memory_budget import steady_advice_mb
-        steady = steady_advice_mb(memory_mb,available,parallel,with_modules=bool(modules))
+        # Keep the first plain pass warm. After a wait, use the existing
+        # conservative import plan, still subject to both measured gates.
+        steady = steady_advice_mb(memory_mb,available,parallel,
+                                  with_modules=bool(modules) or prior_waits > 0)
         extent = max(extent or 0,steady or 0) or None
         discard = extent is not None
     try:
         proc = _run_lean(cmd, with_modules=bool(modules), guarded_mb=memory_mb if backend=="wsl" and guarded else None, diagnostics=advice,
             input=json.dumps({"source": lean_source, "expected": expected, "checker": checker, "timeout": timeout_sec,"modules":list(modules),"cache_namespace":cache_namespace,"memory_mb":memory_mb,"max_parallel":parallel,"discard_profile_cache":discard,"observe_cost":observe,
             "stream_retry":streaming,
-            "quiet_hash":_quiet_hash(backend, parallel, heavy_import=bool(modules) and memory_mb >= 8192),
+            "quiet_hash":_quiet_hash(backend, parallel, heavy_import=memory_mb >= 8192),
             **({"advice_mb":extent} if extent else {})}), timeout=timeout_sec * 5 + 180)
         if proc.returncode:
             return LeanRunResult(127, "", proc.stderr or "Sandbox failure", "unavailable", unavailable=True, diagnostics=advice+[{"stage":"sandbox", "exit_code":proc.returncode}])
@@ -626,6 +629,14 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
         result = LeanRunResult(**record)
         # Separate side channel, absent from signed evidence, logs and retry decisions.
         result._profile_cost = cost
+        # A forced kill can mask the original crash. SIGKILL alone does
+        # not establish memory pressure (timeouts and output limits use it too).
+        memory_kill = result.exit_code in (-9, 137) and result.resource_kind == "MEMORY_LIMIT"
+        if backend == "wsl" and (result.exit_code in (-11, 139) or memory_kill):
+            # A crash can outlive the last observed disk spike. Start recovery
+            # at child exit, leaving the result and retry classification intact.
+            from .io_pressure import defer_after_stall
+            defer_after_stall()
         if result.resource_kind == "ADMISSION_WAIT" and advice and advice[-1]["stage"]=="post_hash_host":
             # Avoid immediately rehashing another large job under unchanged
             # pressure. Windows recovery cannot demonstrate guest recovery.
@@ -942,7 +953,7 @@ class TrustedLeanVerifier:
                 memory_mb=validate_memory_tier(history[-1].get("next_memory_mb",initial_memory) if history else initial_memory)
                 memory_kwargs={"memory_mb":memory_mb} if memory_mb!=MEMORY_TIERS[0] else {}
                 if job_dict["exclusive_mb"] is not None:memory_kwargs["exclusive"]=True
-                if history and history[-1].get("admission_waits", 0) >= 4:
+                if history and history[-1].get("admission_waits", 0) > 0:
                     memory_kwargs["prior_waits"] = history[-1]["admission_waits"]
                 from .trusted_modules import ModuleCache, imported_modules
                 module_cache=ModuleCache(self.db,self.signing_key)

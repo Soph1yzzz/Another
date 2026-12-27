@@ -8,7 +8,7 @@ from math_hub import io_pressure as io, wal_maintenance as wal, memory_budget as
 def test_stall_limits_new_jobs_but_allows_probes(monkeypatch, spike):
     now = [100]
     monkeypatch.setattr(io.time, "monotonic", lambda: now[0])
-    for name in ("_pause_until", "_next_probe", "_next_stall_probe", "_latest"):
+    for name in ("_pause_until", "_next_probe", "_stable_samples", "_next_stall_probe", "_latest"):
         monkeypatch.setattr(io, name, {} if name == "_latest" else 0)
     io._record({"queue": 9})
     io._record({"queue": 10})
@@ -18,6 +18,13 @@ def test_stall_limits_new_jobs_but_allows_probes(monkeypatch, spike):
     io._record(spike)
     assert io.disk_busy()
     now[0] += 2
+    io._record(spike)
+    assert io.disk_busy()
+    for seconds in range(34, 90, 3):
+        now[0] = 102 + seconds
+        io._record(spike)
+        assert io.disk_busy()
+    now[0] = 102 + 90
     io._record(spike)
     assert not io.disk_busy()
     now[0] += 15

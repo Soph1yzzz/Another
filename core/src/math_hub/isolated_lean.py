@@ -565,8 +565,23 @@ def isolate(toolchain: Path, work: Path, writable: bool, timeout: int, libraries
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
+def _limit_dump_mappings():
+    # Piped crash handlers (including WSL) can ignore RLIMIT_CORE. Set the
+    # inherited mapping mask only in this fresh child, before Landlock.
+    # Keep RLIMIT_CORE=0 as well. Kernel notes may still be emitted.
+    mask = Path("/proc/self/coredump_filter")
+    mask.write_text("0\n", encoding="ascii")
+    if int(mask.read_text(encoding="ascii"), 16) != 0:
+        raise RuntimeError("Cannot limit sandbox crash mappings")
+
+
 def child(toolchain: Path, work: Path, mode: str, timeout: int, libraries: list[Path], module_name="Candidate", memory_mb=4096) -> None:
     validate_memory_tier(memory_mb)
+    try:
+        _limit_dump_mappings()
+    except (OSError, ValueError, RuntimeError):
+        # The parent treats exit 125 as unavailable, never a failed proof.
+        raise SystemExit(125) from None
     os.chdir(work)
     isolate(toolchain, work, mode in ("candidate","expected"), timeout, libraries)
     lean = str(toolchain / "bin" / "lean")

@@ -184,7 +184,8 @@ def post_hash_floor_mb(memory_mb, *, with_modules=False):
     validate_memory_tier(memory_mb)
     if memory_mb < 8192:
         return windows_floor_mb(memory_mb)
-    return memory_mb + (2048 if with_modules or memory_mb > 8192 else 0)
+    # Even a candidate with no declared Hub modules can import Mathlib.
+    return memory_mb + 2048
 
 
 def steady_advice_mb(memory_mb, available_mb, parallel=1, *, with_modules=False):
@@ -198,8 +199,9 @@ def steady_advice_mb(memory_mb, available_mb, parallel=1, *, with_modules=False)
     # to authorize a run: both hosts measure again after the full pass.
     margin = max(0, available_mb - serial_host_floor_mb(memory_mb) - HOST_CACHE_PRESSURE_MB)
     projected = max(min(WARM_FLOOR_MB, margin), available_mb-COLD_GROWTH_MB)
-    # Retain less profile cache before importing dependency modules.
-    target = post_hash_floor_mb(memory_mb, with_modules=True) if with_modules else windows_floor_mb(memory_mb)
+    # The first plain pass now reserves the same extra 2 GiB as the
+    # post-hash gate. Keep the larger import/retry plan as the upper bound.
+    target = post_hash_floor_mb(memory_mb, with_modules=True) if with_modules else memory_mb
     return max(0, target + CACHE_HEADROOM_MB - projected) or None
 
 

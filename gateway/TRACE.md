@@ -1,5 +1,7 @@
 # Optional Windows gateway diagnostics
 
+Both HTTP entrypoints enforce the 15-second dispatch budget from request arrival, including catalog lookup, queueing and idle backend renewal. Immediately before calling the backend, the gateway checks the local connection, SDK signal and monotonic deadline even with diagnostics off. Queue rejections are marked `queue_rejected`. Other pre-dispatch refusals are marked `not_dispatched`. A disconnect observed after dispatch cannot establish rollback. Preserve the original key and reconcile an unknown outcome before further action. This guard does not extend the SDK response timeout.
+
 Compare a local tunnel log and one GPT trace using offset-aware times.
 Run from the repository root, for example
 

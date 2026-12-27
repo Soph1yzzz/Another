@@ -1,4 +1,24 @@
 // Separate per-family pools. Only initialization and idle ping may be retried.
+// Captured at HTTP ingress, including body, catalog and idle reconnect time.
+// Do not pass this signal into an in-flight call: execution may already have begun.
+export function dispatchWindow(req, res, budgetMs) {
+  const deadline=performance.now()+budgetMs;
+  return signal => {
+    const allowed=()=>!signal?.aborted && !req.aborted && !res.destroyed &&
+      !res.closed && !res.writableEnded && !res.socket?.destroyed && performance.now()<deadline;
+    allowed.deadline=deadline;
+    allowed.watch=cancel=>{
+      res.once('close',cancel);
+      signal?.addEventListener('abort',cancel,{once:true});
+      return ()=>{
+        res.off('close',cancel);
+        signal?.removeEventListener('abort',cancel);
+      };
+    };
+    return allowed;
+  };
+}
+
 export function createPoolClass({
   openBackend, terminalStdioFaults, lifecycle, failedBackends, PoolBusy, poolLimit, queueLimit, queueWaitMs
 }) {
@@ -55,7 +75,8 @@ export function createPoolClass({
       const slot=reserved || {pool:this,busy:true,client:null};
       slot.dead=false;
       slot.starting=true;
-      if(this.failure)this.failure={owner:slot};
+      // A cancelled reservation must leave the original failure fence intact.
+      if(this.failure)this.failure.owner=slot;
       if(!reserved)this.slots.push(slot);
       return slot;
     }
@@ -63,7 +84,7 @@ export function createPoolClass({
       // A waiter for a specific slot never holds up a free sibling.
       for(let i=0;i<this.waiters.length;) {
         const w=this.waiters[i];
-        if(performance.now()>=w.deadline){this.waiters.splice(i,1);w.expire();continue;}
+        if(performance.now()>=w.deadline || (w.allowed && !w.allowed())){this.waiters.splice(i,1);w.expire();continue;}
         if(!this.slots.length && w.order>this.failure?.through)this.failure=null;
         const slot=this.take(w.order,w.reserved);
         if(!slot) {
@@ -77,28 +98,32 @@ export function createPoolClass({
           if(!gate || pending || (w.reserved && cooling)){i++;continue;}
         }
         this.waiters.splice(i,1);
-        clearTimeout(w.timer);
+        w.clear();
         if(slot)w.resolve(slot);
         else w.reject(new Error("Backend startup failed before dispatch"));
       }
     }
-    acquire(order,queuedAt,reserved=null) {
+    acquire(order,queuedAt,reserved=null,allowed) {
+      if(allowed && !allowed())throw new Error("Request ended before dispatch");
       if(!this.waiters.length || (reserved && this.waiters[0].order>order)) {
         const slot=this.take(order,reserved);
         if(slot)return Promise.resolve(slot);
       }
-      const deadline=queuedAt+queueWaitMs;
+      const deadline=Math.min(queuedAt+queueWaitMs,allowed?.deadline??Infinity);
       return new Promise((resolve,reject)=>{
-        const w={resolve,reject,order,deadline,reserved};
+        const w={resolve,reject,order,deadline,reserved,allowed};
+        w.clear=()=>{clearTimeout(w.timer);w.unwatch?.();};
         w.expire=()=>{
-          clearTimeout(w.timer);
+          w.clear();
           lifecycle.queue_rejected++;
           reject(new PoolBusy("Backend queue wait expired; no tool executed"));
         };
-        w.timer=setTimeout(()=>{
+        const cancel=()=>{
           const i=this.waiters.indexOf(w);
           if(i>=0){this.waiters.splice(i,1);w.expire();this.pump();}
-        },Math.max(0,deadline-performance.now()));
+        };
+        w.timer=setTimeout(cancel,Math.max(0,deadline-performance.now()));
+        w.unwatch=allowed?.watch?.(cancel);
         this.waiters.push(w);
         if(reserved)this.waiters.sort((a,b)=>a.order-b.order);
         // A new arrival can enable recovery for the FIFO head. Drain
@@ -107,7 +132,7 @@ export function createPoolClass({
         if(!reserved && this.waiters.length>queueLimit &&
            this.waiters.filter(item=>!item.reserved).length>queueLimit){
           this.waiters.pop();
-          clearTimeout(w.timer);
+          w.clear();
           lifecycle.queue_rejected++;
           reject(new PoolBusy("Backend queue full; no tool executed"));
         }
@@ -122,9 +147,10 @@ export function createPoolClass({
       })();
       await slot.retiring;
     }
-    release(slot) {
+    release(slot,refresh=true) {
       if(slot.dead) {void this.retire(slot);return;}
-      slot.idleSince=performance.now();
+      // A refused stale read supplied no liveness evidence for the next write.
+      if(refresh)slot.idleSince=performance.now();
       slot.busy=false;
       this.pump();
     }
@@ -140,13 +166,27 @@ export function createPoolClass({
         this.confirmed();
       } finally {slot.probing=false;}
     }
-    async run(fn,expectedDigest=null,freshWrite=false,timing) {
+    async run(fn,expectedDigest=null,freshWrite=false,timing,canStart) {
+      if(canStart && !canStart())throw new Error("Request ended before dispatch");
+      let refused=false;
       timing?.("queue_entered");
       const order=++this.sequence, queuedAt=performance.now();
       if(!this.waiters.length && !this.slots.length)this.failure=null;
-      const slot=await this.acquire(order,queuedAt);
+      const slot=await this.acquire(order,queuedAt,null,canStart);
+      const check=()=>{
+        if(canStart && !canStart()){
+          refused=true;
+          // An unused opening has no client to return to the pool.
+          if(!slot.client){
+            slot.dead=true;
+            if(this.failure?.owner===slot)delete this.failure.owner;
+          }
+          throw new Error("Request ended before dispatch");
+        }
+      };
       timing?.("slot_acquired");
       try {
+        check();
         // Only probe a reusable idle pipe, before any application request.
         // Ping has no worker payload and performs no database operation.
         if(freshWrite && slot.client && this.idle(slot)) {
@@ -165,13 +205,15 @@ export function createPoolClass({
             slot.closedForRenewal=true;
             // A close may outlast the queue budget. The position is still
             // owned; any additional wait for the gate uses the original deadline.
-            await this.acquire(order,queuedAt,slot);
+            check();
+            await this.acquire(order,queuedAt,slot,canStart);
+            check();
           }
         }
         if(!slot.client) {
           // The recovery itself is already the replacement. No nested EOF retry.
           const reserveRetry=lost=>{
-            const retry=lost && !slot.closedForRenewal && !this.failure && this.catalog!==null &&
+            const retry=lost && (!canStart || canStart()) && !slot.closedForRenewal && !this.failure && this.catalog!==null &&
               !failedBackends.has(this.actor);
             // A reserved retry has its own failure boundary. Its later
             // loss must include arrivals during the second handshake.
@@ -213,11 +255,16 @@ export function createPoolClass({
           // An unprobed stale read proves liveness only on completion.
           slot.verifiedAtDispatch=!this.idle(slot);
           this.pump(); // Let waiters progress before this tool completes.
+          // Last synchronous check after all queue/probe/handshake awaits.
+          check();
           return fn(slot);
         });
         if(!slot.dead)this.confirmed();
         return result;
       } catch(e) {
+        // A cancelled renewal still owns a dead slot. The finally block
+        // retires it without counting a second backend failure.
+        if(refused || (slot.closedForRenewal && e instanceof PoolBusy))throw e;
         timing?.("pool_failed");
         lifecycle.backend_failed++;
         if(!slot.closedForRenewal || slot.starting)this.connectionFailed(slot);
@@ -228,7 +275,7 @@ export function createPoolClass({
         if(!freshWrite && (e?.code===-32001 || terminalStdioFaults.has(e))) void retiring.catch(()=>{});
         else await retiring;
         throw e; // never replay an ambiguous call
-      } finally {slot.verifiedAtDispatch=false;this.release(slot);}
+      } finally {slot.verifiedAtDispatch=false;this.release(slot,!refused);}
     }
     async metadata() {
       if(this.catalog) return this.catalog;

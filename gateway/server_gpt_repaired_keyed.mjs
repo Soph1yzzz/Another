@@ -126,7 +126,7 @@ async function openBackend(actor, reserveRetry, timing) {
     return {client,pipe,tools,digest:catalogDigest(tools),instructions:client.getInstructions()};
   } catch(e) { reserveRetry(false); await client.close(); throw e; }
 }
-import {createPoolClass} from './backend_pool.mjs';
+import {createPoolClass,dispatchWindow} from './backend_pool.mjs';
 const BackendPool=createPoolClass({
   openBackend, terminalStdioFaults, lifecycle, failedBackends, PoolBusy, poolLimit, queueLimit, queueWaitMs
 });
@@ -136,7 +136,7 @@ function poolFor(actor) {
 }
 // One SDK Server + transport per HTTP POST. The Python worker handle is
 // independently authenticated on every tool call; no identity is stored here.
-async function createRequestServer(actor,observation) {
+async function createRequestServer(actor,observation,canStart) {
   const pool=poolFor(actor);
   const {tools,digest,instructions}=await pool.metadata();
   const server = new Server({name:`Another-${actor}`,version:HUB_VERSION},{capabilities:{tools:{}},instructions});
@@ -148,14 +148,13 @@ async function createRequestServer(actor,observation) {
     if (!names.has(params.name)) {observation?.phase('uncatalogued_tool');return {content:[{type:'text',text:'Unknown research tool'}],isError:true};}
     const trace=callTrace.begin(params.name);
     const note=observation?.tool(params.name,trace.ref);
-    // Observe this SDK envelope only; do not pass the signal to the backend or
-    // change dispatch, cancellation, retries, or task lifetime.
-    const signal=note?extra?.signal:null;
+    // Cancellation applies only before dispatch and is independent of tracing.
+    const signal=extra?.signal;
     const onAbort=()=>note?.('sdk_abort_signal');
     if (signal?.aborted)onAbort();
     else signal?.addEventListener('abort',onAbort,{once:true});
     let result, dispatched=false;
-    try {result=await pool.run(async s=>{dispatched=true;callTrace.mark(trace,"sdk_invoked");trace.stage="dispatched";note?.('backend_send_started');activeCalls++;peakCalls=Math.max(peakCalls,activeCalls);calls++;try{const response=await s.client.callTool({name:params.name,arguments:params.arguments || {},_meta:{"another/call_ref":trace.ref}});callTrace.mark(trace,"sdk_reply");note?.("sdk_reply");return response;}catch(e){callTrace.mark(trace,"sdk_rejected");note?.('backend_sdk_rejected',e?.code);throw e;}finally{activeCalls--; }},digest,!readOnly.has(params.name),phase=>{callTrace.mark(trace,phase);note?.(phase);});}
+    try {result=await pool.run(async s=>{dispatched=true;callTrace.mark(trace,"sdk_invoked");trace.stage="dispatched";note?.('backend_send_started');activeCalls++;peakCalls=Math.max(peakCalls,activeCalls);calls++;try{const response=await s.client.callTool({name:params.name,arguments:params.arguments || {},_meta:{"another/call_ref":trace.ref}});callTrace.mark(trace,"sdk_reply");note?.("sdk_reply");return response;}catch(e){callTrace.mark(trace,"sdk_rejected");note?.('backend_sdk_rejected',e?.code);throw e;}finally{activeCalls--; }},digest,!readOnly.has(params.name),phase=>{callTrace.mark(trace,phase);note?.(phase);},canStart(signal));}
     catch(e) {
       if(e instanceof PoolBusy) {note?.('backend_queue_rejected');callTrace.finish(trace,'queue_rejected');return {content:[{type:'text',text:e.message}],isError:true};}
       note?.(dispatched?'backend_outcome_unknown':'backend_not_dispatched',e?.code);
@@ -208,6 +207,7 @@ async function primeBackends() {
 }
 const inflight=new Set();
 const listener=http.createServer(async(req,res)=>{
+  const canStart=dispatchWindow(req,res,queueWaitMs);
   let reserved=false, pair, done, observation;
   try {
     const url=new URL(req.url,'http://127.0.0.1');
@@ -244,7 +244,7 @@ const listener=http.createServer(async(req,res)=>{
     }
     if(res.destroyed){observation?.phase('response_unusable');return;}
     observation?.phase('catalog_wait');
-    pair=await createRequestServer('gpt',observation);
+    pair=await createRequestServer('gpt',observation,canStart);
     if(res.destroyed){observation?.phase('response_unusable');return;}
     observation?.phase('sdk_ready');
     await pair.transport.handleRequest(req,res,parsed);

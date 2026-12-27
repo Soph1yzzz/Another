@@ -1241,7 +1241,7 @@ for (const {name,poolLimit=3,requests=poolLimit,idle=0,failed=0,boot=8000,late=0
 def test_failed_recovery_is_shared_before_dispatch(server):
     root = Path(__file__).resolve().parent
     source = (root / server).read_text(encoding="utf8")
-    backend = source[source.index("const terminalStdioFaults="):source.index("import {createPoolClass}")] + pool_source(root, server)
+    backend = source[source.index("const terminalStdioFaults="):source.index("import {createPoolClass")] + pool_source(root, server)
     script = '''
 import assert from 'node:assert/strict';
 import {fileURLToPath} from 'node:url';

@@ -144,6 +144,7 @@ class Timed(sqlite3.Connection):
         self._holds=[]
         self._locks=[]
         self._sql_stats={}
+        self._read_entered=False
         self._slow_sites={}
         self._omitted=0
     def _mark(self,kind,start,line,err=None):
@@ -202,6 +203,13 @@ class Timed(sqlite3.Connection):
         if kind not in ('SELECT','INSERT','UPDATE','DELETE','BEGIN','COMMIT','ROLLBACK','PRAGMA','WITH'):kind='OTHER'
         if kind=='BEGIN' and 'IMMEDIATE' in sql.upper():kind='BEGIN_WRITE'
         line=sys._getframe(1).f_lineno
+        if (self._trace and kind in ("SELECT", "WITH") and
+                self._site in ("list_artifacts", "search_research_knowledge", "read_state") and
+                self._site == _tool.get() and not self._read_entered):
+            self._read_entered=True
+            # A killed backend cannot emit close timings. Record only the
+            # first query location, never statement text, bindings or rows.
+            _boundary(_ref.get(), self._site, "read_query_enter", line=line, kind=kind)
         t=time.perf_counter()
         try:res=super().execute(sql,*args,**kwargs)
         except Exception as exc:

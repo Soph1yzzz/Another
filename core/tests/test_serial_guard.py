@@ -88,7 +88,7 @@ def test_heavy_import_limits_readers_before_the_first_pressure_sample(monkeypatc
     for modules in ([], [{"name": "HubDep_" + "a"*64}]):
         v._lean_runner_once("theorem t : True := trivial", "t", formal_statement="theorem t : True",
                             memory_mb=8192, modules=modules)
-    assert sent == [(8192, False), (8192, True)]
+    assert sent == [(8192, True), (8192, True)]
     assert not v._quiet_hash("wsl", 2, heavy_import=True)
     assert not v._quiet_hash("linux", 1, heavy_import=True)
     monkeypatch.setattr(io_pressure, "recent_io_pressure", lambda: True)

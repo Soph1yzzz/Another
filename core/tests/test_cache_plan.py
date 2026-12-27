@@ -123,10 +123,11 @@ def test_serial_steady_range_only_for_approved_tier():
     assert budget.steady_advice_mb(8192,17000,2) is None
     assert budget.steady_advice_mb(8192,None) is None
     assert budget.steady_advice_mb(8192,6143) is None
-    assert budget.steady_advice_mb(8192,6144)==6656
-    assert budget.steady_advice_mb(8192,17408)==3328
-    assert budget.steady_advice_mb(8192,18432)==2560
-    assert budget.steady_advice_mb(8192,20992) is None
+    assert budget.steady_advice_mb(8192,6144)==8704
+    assert budget.steady_advice_mb(8192,17408)==5376
+    assert budget.steady_advice_mb(8192,18432)==4608
+    assert budget.steady_advice_mb(8192,20992)==2048
+    assert budget.steady_advice_mb(8192,23040) is None
     assert budget.steady_advice_mb(8192,24000) is None
 
 
@@ -148,7 +149,7 @@ def test_real_gate_then_budgeted_pass(monkeypatch):
     attempt(4096)
     monkeypatch.setenv("MATH_HUB_WSL_CACHE_ADVICE","0")
     attempt(8192)
-    assert received[0]["advice_mb"]==3328
+    assert received[0]["advice_mb"]==5376
     assert received[0]["discard_profile_cache"] is True
     assert all("advice_mb" not in r and not r["discard_profile_cache"] for r in received[1:])
     assert [r["memory_mb"] for r in received]==[8192,4096,8192]
