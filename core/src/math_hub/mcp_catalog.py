@@ -508,7 +508,7 @@ _v4_properties["get_research_identity"]["check_dependencies"]={
     "type":["object","null"],"additionalProperties":False,
     "properties":{"problem_id":{"type":"string"},"dependencies":{"type":"array","items":S,"maxItems":1024}},
     "required":["problem_id","dependencies"],
-    "description":"Read-only dependency preflight. No claim created. Revalidated at submission."}
+    "description":"Read-only dependency preflight. STALE_PINS identifies historical pins that block formal submission. Review changes before revising. Never auto-repin. No claim created."}
 _v4_properties["get_research_identity"]["write_receipt_key"]={
     "type":["string","null"],"minLength":1,"maxLength":128,
     "description":"Read your committed commit_result or propose_claim receipt by original key. UNKNOWN is inconclusive. No blind retry. Only recover_write with the preserved original request can resolve it.",

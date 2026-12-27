@@ -226,27 +226,62 @@ class _Evaluation(dict):
 def _scope(cache):
     return cache if isinstance(cache,_Evaluation) else _Evaluation()
 
+def _run_steps(first):
+    """Drive depth-first trust checks without nesting Python calls.
+
+    Each frame yields one child check. Send the result or propagate a source
+    error to the enclosing archive handler. A spent budget always aborts.
+    """
+    stack = [first]
+    value = error = None
+    while stack:
+        try:
+            child = stack[-1].send(value) if error is None else stack[-1].throw(error)
+        except StopIteration as done:
+            stack.pop()
+            value, error = done.value, None
+        except _TrustLimit:
+            raise
+        except (ConflictError, NotFoundError, ValueError) as exc:
+            stack.pop()
+            if not stack:
+                raise
+            value, error = None, exc
+        else:
+            stack.append(child)
+            value = error = None
+    return value
+
+
 def _trusted(svc,conn,claim_id,artifact_id=None,seen=None,cache=None,*,budget=None):
-    if isinstance(cache,_Evaluation) and budget is None: budget=cache
-    if cache is None: cache={}
-    key=(claim_id,artifact_id)
-    root=seen is None
-    if claim_id in (seen or ()): return []
-    if isinstance(cache,_Evaluation): cache.add_candidate()
-    if key in cache: return cache[key]
-    # Dependency snapshots include all transitive dependencies; fail closed on cycles.
-    seen=set() if seen is None else seen
-    if claim_id in seen: return []
-    seen=seen|{claim_id}
+    if budget is None:
+        budget = _scope(cache)
+    if cache is None:
+        cache = {}
+    active = set(seen or ())
+    return _run_steps(_proof_steps(svc, conn, claim_id, artifact_id, active, cache, budget, seen is None))
+
+
+def _proof_steps(svc, conn, claim_id, artifact_id, active, cache, budget, root=False):
+    key = (claim_id, artifact_id)
+    if claim_id in active:
+        return []
+    if isinstance(budget, _Evaluation): budget.add_candidate()
+    if key in cache:
+        return cache[key]
     c=_one(conn,"SELECT * FROM claims WHERE claim_id=?",(claim_id,))
     if c["formal_status"]!="FORMAL_VERIFIED":
         cache[key]=[]
         return []
     deps=svc._dependency_snapshot(conn,claim_id,c["problem_id"],budget=budget)
-    for dep in deps:
-        if not _trusted(svc,conn,dep,seen=seen,cache=cache,budget=budget):
-            if root: cache[key]=[]
-            return []
+    active.add(claim_id)
+    try:
+        for dep in deps:
+            if not (yield _proof_steps(svc, conn, dep, None, active, cache, budget)):
+                if root: cache[key]=[]
+                return []
+    finally:
+        active.remove(claim_id)
     rows=conn.execute("SELECT * FROM verification_evidence WHERE claim_id=? AND claim_version=? ORDER BY created_at DESC",(claim_id,c["version"]))
     result=[]
     for e in rows:
@@ -255,7 +290,7 @@ def _trusted(svc,conn,claim_id,artifact_id=None,seen=None,cache=None,*,budget=No
             result.append(dict(e))
     # A successful proof of the dependency DAG is independent of its caller.
     # Never cache context-dependent failures or cycles.
-    if isinstance(cache,_Evaluation): cache.add_candidate(0)
+    if isinstance(budget, _Evaluation): budget.add_candidate(0)
     if result or root: cache[key]=result
     return result
 
@@ -263,14 +298,22 @@ def _semantic_trusted(svc,conn,cid,expected,*,seen=frozenset(),trusted_cache=Non
     return _semantic_state(svc,conn,cid,expected,seen,_scope(trusted_cache))["state"]=="TRUSTED"
 
 def _semantic_state(svc,conn,cid,expected,seen,work):
-    key=(cid,expected["version"],expected["hash"])
+    return _run_steps(_semantic_steps(svc, conn, cid, expected, set(seen), work))
+
+
+def _semantic_steps(svc, conn, cid, expected, active, work):
+    key = (cid, expected["version"], expected["hash"])
     work.add_candidate()
-    if key in seen or len(seen)>=MAX_DEPENDENCY_DEPTH:
-        raise _TrustLimit("Cycle or semantic depth limit")
+    if key in active:
+        raise _TrustLimit("Cyclic semantic dependency")
     if key not in work.semantic:
-        value=_resolve_source(svc,conn,cid,expected,seen|{key},work)
-        work.semantic[key]=value
+        active.add(key)
+        try:
+            work.semantic[key] = yield from _resolve_source(svc, conn, cid, expected, active, work)
+        finally:
+            active.remove(key)
     return work.semantic[key]
+
 
 def _resolve_source(svc,conn,cid,expected,seen,work):
     c=_one(conn,"SELECT version,content_hash,problem_id FROM claims WHERE claim_id=?",(cid,))
@@ -305,7 +348,7 @@ def _resolve_source(svc,conn,cid,expected,seen,work):
                 outcomes=[]
                 for x in conn.execute("SELECT attempt_id FROM formalization_attempts WHERE archive_id=? ORDER BY attempt_id",(aid,)):
                     try:
-                        prepared=_attempt(svc,conn,x[0],source_prepared=source,trusted_cache=work,semantic_seen=seen)
+                        prepared = yield from _attempt_steps(svc,conn,x[0],source_prepared=source,trusted_cache=work,semantic_seen=seen)
                         if prepared[4]:
                             result=_evaluate(svc,conn,x[0],prepared=prepared,trusted_cache=work)
                             if result["status"]=="FORMALLY_CERTIFIED":
@@ -371,7 +414,12 @@ def _stale_source_pins(conn,pins):
             yield cid,pin
 
 def _attempt(svc,conn,attempt_id,*,full_attachments=True,source_prepared=None,trusted_cache=None,check_order=True,semantic_seen=frozenset()):
-    trusted_cache=_scope(trusted_cache)
+    return _run_steps(_attempt_steps(svc,conn,attempt_id,full_attachments=full_attachments,
+                                     source_prepared=source_prepared,trusted_cache=_scope(trusted_cache),
+                                     check_order=check_order,semantic_seen=set(semantic_seen)))
+
+
+def _attempt_steps(svc,conn,attempt_id,*,source_prepared,trusted_cache,semantic_seen,full_attachments=True,check_order=True):
     trusted_cache.add_candidate()
     x=_one(conn,"SELECT * FROM formalization_attempts WHERE attempt_id=?",(attempt_id,))
     a,t,h,r,authors,rh=source_prepared if source_prepared is not None else _source(svc,conn,x["archive_id"],full_attachments=full_attachments,budget=trusted_cache)
@@ -390,7 +438,13 @@ def _attempt(svc,conn,attempt_id,*,full_attachments=True,source_prepared=None,tr
     evidence=_ordered_evidence(svc,conn,x,trusted_cache) if check_order else []
     if not check_order and any(_stale_source_pins(conn,original_deps)):
         raise ConflictError("Source dependency has changed")
-    if evidence and any(not _semantic_trusted(svc,conn,d,pin,seen=semantic_seen,trusted_cache=trusted_cache) for d,pin in original_deps.items()): evidence=[]
+    if evidence:
+        # A prepared attempt with evidence has all source decisions cached.
+        for d,pin in original_deps.items():
+            dep = yield _semantic_steps(svc,conn,d,pin,semantic_seen,trusted_cache)
+            if dep["state"] != "TRUSTED":
+                evidence=[]
+                break
     excluded=authors|_authors(conn,f)|{x["actor_id"]}
     trusted_cache.add_candidate(0)
     return x,a,t,f,evidence,excluded

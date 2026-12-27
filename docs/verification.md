@@ -40,3 +40,9 @@ The test provisions an isolated signing key. Production signing keys are never s
 ## What a result means
 
 Lean checks the formal target. Alignment review checks that the target expresses the intended claim. Changes to pinned dependencies can invalidate prior evidence. Novelty assessment and publication approval require separate decisions.
+
+## Dependency preflight
+
+Use `get_research_identity` with `check_dependencies` before proposing a long chain. There is no separate 96-level cutoff. The whole graph must fit within 4,096 nodes including the candidate and 32,768 edges. The reported maximum depth follows from the node limit. Individual operations also have work budgets. Exhaustion never counts as a successful check.
+
+`STALE_PINS` reports historical references and up to 16 parent edges. Review the affected sources and obtain fresh reviews for changed bindings. Preflight never rewrites references, reserves revisions or certifies a claim. A successful read only covers the submitted dependencies at that instant.

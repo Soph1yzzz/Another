@@ -2,8 +2,9 @@
 from .models import ConflictError
 from .snapshot_reads import row as _row, rows as _rows
 
-MAX_DEPENDENCY_DEPTH = 96
 MAX_DEPENDENCY_NODES = 4096
+# A simple path cannot have more edges than distinct nodes minus one.
+MAX_DEPENDENCY_DEPTH = MAX_DEPENDENCY_NODES - 1
 MAX_DEPENDENCY_EDGES = 32768
 
 def authors(conn, claim_id, version=None, artifact_id=None):

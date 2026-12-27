@@ -55,12 +55,17 @@ class ClaimDependencies:
         self, conn, claim_id, problem_id, *, budget, proposed, revision_cache,
         stats, max_depth, MAX_DEPENDENCY_EDGES, MAX_DEPENDENCY_NODES,
     ) -> dict[str, Any]:
+        # Only callers with a tighter, explicit evaluation budget limit depth.
+        limit_depth = max_depth < MAX_DEPENDENCY_NODES - 1
         snapshot = {}
         visiting = set()
         heights = {}
         longest_child = {}
         history={}
         edges = 0
+        stale = {}
+        stale_edges = []
+        stale_count = 0
         def load(ref, parent_problem, base):
             if budget is not None:
                 budget.add_candidate()
@@ -99,6 +104,8 @@ class ClaimDependencies:
                 if snapshot[cid] != item:
                     raise ConflictError("Conflicting dependency revisions")
                 return cid, None, None
+            if stats is not None and (row["version"], row["content_hash"]) != (rev["version"], rev["content_hash"]):
+                stale[cid] = (rev["version"], row["version"])
             return cid, row, rev
 
         # Explicit DFS. An exit frame validates the longest path even if a
@@ -132,7 +139,15 @@ class ClaimDependencies:
                 if edges > MAX_DEPENDENCY_EDGES + int(proposed is None):
                     raise ConflictError("Dependency edge budget exceeded")
                 cid, row, rev = load(ref, parent, base)
-                if len(visiting) > max_depth:
+                # The same stale revision may be pinned by several parents.
+                # Report a bounded sample, including edges that hit the memo.
+                if stats is not None and cid in stale:
+                    stale_count += 1
+                    if len(stale_edges) < 16:
+                        pinned, current = stale[cid]
+                        stale_edges.append(dict(pinned=f"{cid}@{pinned}", current=f"{cid}@{current}",
+                                                via=f"{base[0]}@{base[1]}" if base else None))
+                if limit_depth and len(visiting) > max_depth:
                     raise ConflictError(f"Dependency depth limit {max_depth} exceeded at {cid}")
                 if row is not None:
                     if len(heights) + len(visiting) >= MAX_DEPENDENCY_NODES:
@@ -150,7 +165,7 @@ class ClaimDependencies:
                 continue
             frame=stack[-1]
             longest=max(frame[4],child_height+1)
-            if longest>max_depth:
+            if limit_depth and longest > max_depth:
                 raise ConflictError(f"Dependency depth limit {max_depth} exceeded via {cid}")
             if stats is not None and longest > frame[4]:
                 longest_child[frame[2][0] if frame[2] is not None else None] = cid
@@ -162,5 +177,6 @@ class ClaimDependencies:
                 current=longest_child[current]
                 path.append(f"{current}@{snapshot[current]['version']}")
             stats.update(depth=len(path),longest_path=path,edges=edges-int(proposed is None),
+                         stale_pin_count=len(stale), stale_edge_count=stale_count, stale_edges=stale_edges,
                          max_nodes=MAX_DEPENDENCY_NODES,max_edges=MAX_DEPENDENCY_EDGES)
         return snapshot

@@ -302,7 +302,8 @@ def _dispatch_tool(svc: ResearchHubService, name: str, args: dict[str, Any], *, 
                 pins=svc._pin_dependencies(conn,check_deps["dependencies"],pid)
                 stats={}
                 deps=svc._dependency_snapshot(conn,None,pid,proposed=pins,stats=stats)
-                result["dependency_check"]={"status":"VALID_AT_READ","pinned":pins,
+                status = "STALE_PINS" if stats["stale_pin_count"] else "VALID_AT_READ"
+                result["dependency_check"]={"status":status,"pinned":pins,
                                             "node_count":1+len(deps),"max_depth":MAX_DEPENDENCY_DEPTH,**stats}
         if handle is None:
             result["auth_status"]="WORKER_HANDLE_MISSING"
