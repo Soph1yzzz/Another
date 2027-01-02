@@ -100,7 +100,9 @@ def test_stale_and_cross_claim_artifacts_rejected(hub):
     a1 = artifact(svc, pid, c1)
     with pytest.raises(ConflictError):
         queue(svc, pid, c2, a1)
-    svc.update_claim(claim_id=c1, expected_version=1, statement="changed", actor_id="neon", session_id="s2")
+    with pytest.raises(PermissionBoundaryError):
+        svc.update_claim(claim_id=c1, expected_version=1, statement="changed", actor_id="neon", session_id="s2")
+    svc.update_claim(claim_id=c1, expected_version=1, statement="changed", actor_id="gpt", session_id="s")
     with pytest.raises(ConflictError):
         queue(svc, pid, c1, a1)
     with pytest.raises(ConflictError):
@@ -114,7 +116,7 @@ def test_transitive_dependency_change_cancels_running_verification(hub):
     top = claim(svc, pid, "top", [middle])
     queue(svc, pid, top, artifact(svc, pid, top, name="top"), "top")
     def delayed_runner(src, decl, timeout):
-        svc.update_claim(claim_id=leaf, expected_version=1, statement="changed", actor_id="neon", session_id="s2")
+        svc.update_claim(claim_id=leaf, expected_version=1, statement="changed", actor_id="gpt", session_id="s")
         return LeanRunResult(0, f"'{decl}' does not depend on any axioms", "", "test")
     result = TrustedLeanVerifier(db, secret=b"test", runner=delayed_runner).process_next_job()
     assert result["verdict"] == "STALE"

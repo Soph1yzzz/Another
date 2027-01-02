@@ -186,7 +186,11 @@ def test_cache_hint_cannot_bound_digest(tmp_path, monkeypatch):
             assert lean.digest(path, size_hint=1) == hashlib.sha256(body).hexdigest()
     sizes = [budget.steady_advice_mb(8192, free) or 0 for free in range(10240, 23041, 128)]
     assert sizes == sorted(sizes, reverse=True)
-    assert sizes[0] == 8704 and sizes[-1] == 0
+    # The hint tapers from the post-hash reserve to the plain target.
+    assert sizes[0] == 10752 and sizes[-1] == 0
+    assert budget.steady_advice_mb(8192, 12288) == 9728
+    assert budget.steady_advice_mb(8192, 13312) == 8704
+    assert budget.steady_advice_mb(8192, 13312, with_modules=True) == 10752
 
 
 @pytest.mark.parametrize("after_hash",[5000, None])
