@@ -48,12 +48,15 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "read_state",
-        "description": "Read the canonical state (problem, informational budget accounting, branches, claims, orthogonal statuses, active leases) for a problem. Budget is not a research quota.",
+        "description": "Read the canonical state (problem, informational budget accounting, branches, claims, orthogonal statuses, active leases) for a problem. Budget is not a research quota. Choose primary sources, counterexamples and alternate branches independently. Optional claim_limit pages only claims. Follow next_offset with expected_event_id from claim_page. Live pages can drift even at the same event head. Use exact revisions for evidence and omit pagination for one complete read.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "problem_id": {"type": "string"},
                 "compact": {"type": "boolean", "default": True},
+                "claim_limit": {"type":"integer", "minimum":1, "maximum":200},
+                "claim_offset": {"type":"integer", "minimum":0},
+                "expected_event_id": {"type":"integer", "minimum":0},
             },
             "required": ["problem_id"],
         },
@@ -404,10 +407,10 @@ TOOLS.extend([
 ])
 TOOLS.extend([
     _read_tool("list_finalization_queue","Persistent asynchronous queue. Archived candidates are not certified. Use after each research turn; never wait idly.",{"problem_id":S,"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0}}),
-    _read_tool("get_finalization_target","Get exact original, Lane review and hash, bounded newest-first attempt summaries. Fetch one exact historical formal target and evidence using attempt_id; paginate using next_attempt_offset. Use archive_id=\"assigned\" with your worker_handle to resolve your current lease.",{"archive_id":S,"attempt_id":{"type":"string","minLength":1,"description":"One exact attempt ID belonging to the archive; omit for summaries only."},"attempt_limit":{"type":"integer","minimum":1,"maximum":50},"attempt_offset":{"type":"integer","minimum":0}},["archive_id"]),
+    _read_tool("get_finalization_target","Get exact original, Lane review and hash, bounded newest-first attempt summaries. For a pending review, use the exact review_target binding_hash and evidence_id matching the assigned task. Never transfer votes between evidence records. Fetch one exact historical formal target and evidence using attempt_id; paginate using next_attempt_offset. objection_offset selects one full negative review (zero based) and a page of up to 64 IDs. Use archive_id=\"assigned\" with your worker_handle to resolve your current lease.",{"archive_id":S,"objection_offset":{"type":"integer","minimum":0},"attempt_id":{"type":"string","minLength":1,"description":"One exact attempt ID belonging to the archive; omit for summaries only."},"attempt_limit":{"type":"integer","minimum":1,"maximum":50},"attempt_offset":{"type":"integer","minimum":0}},["archive_id"]),
     _read_tool("record_lane_audit","Third independent researcher rechecks the exact Lane review and original candidate. Reject any error; immutable.",{"archive_id":S,"expected_target_hash":S,"expected_review_hash":S,"verdict":{"type":"string","enum":["PASS","REJECT"]},"checks":{"type":"object","description":"Copy exactly get_finalization_target.audit_checks; include both audit-only keys for ADVERSARIAL_AUDIT, neither for DISCOVERY. Each value must be a nonblank plain string (1-16000 characters). PASS or REJECT goes only in the top-level verdict.","properties":{k:{"type":"string","minLength":1,"maxLength":16000,"pattern":r"\S"} for k in finalization.AUDIT_CHECKS+adversarial.AUDIT_CHECKS},"required":list(finalization.AUDIT_CHECKS),"additionalProperties":False,"oneOf":[{"maxProperties":len(finalization.AUDIT_CHECKS)},{"required":list(adversarial.AUDIT_CHECKS)}]}},["archive_id","expected_target_hash","expected_review_hash","verdict","checks"]),
     _read_tool("submit_formalization","After Lane audit, bind an exact Lean artifact and formal claim to an archived source. Preserve source revision; a separate claim is allowed. Then request_verification; do other work.",{"archive_id":S,"expected_target_hash":S,"formal_claim_id":S,"formal_artifact_id":S,"expected_formal_hash":S},["archive_id","expected_target_hash","formal_claim_id","formal_artifact_id","expected_formal_hash"]),
-    _read_tool("record_formal_alignment","Independent check of original problem versus exact kernel-proved statement, scope, assumptions, vacuity and proof direction. PASS never proves novelty.",{"attempt_id":S,"evidence_id":S,"expected_binding_hash":S,"verdict":{"type":"string","enum":["PASS","REJECT"]},"checks":{"type":"object","description":"Copy exactly get_finalization_target.alignment_checks; include both audit-only keys for ADVERSARIAL_AUDIT, neither for DISCOVERY. Nonempty written findings.","properties":{k:{"type":"string","minLength":1,"maxLength":16000} for k in finalization.ALIGNMENT_CHECKS+adversarial.AUDIT_CHECKS},"required":list(finalization.ALIGNMENT_CHECKS),"additionalProperties":False,"oneOf":[{"maxProperties":len(finalization.ALIGNMENT_CHECKS)},{"required":list(adversarial.AUDIT_CHECKS)}]}},["attempt_id","evidence_id","expected_binding_hash","verdict","checks"]),
+    _read_tool("record_formal_alignment","Independent check of original problem versus exact kernel-proved statement, scope, assumptions, vacuity and proof direction. PASS never proves novelty. For objections send the exact objection_set and cover the entire ordered list with 1-based inclusive response ranges.",{"objection_set":{"type":"object","properties":{"policy":S,"count":{"type":"integer","minimum":0},"last_event_id":{"type":"integer","minimum":0},"digest":S},"required":["policy","count","last_event_id","digest"],"additionalProperties":False},"responses":{"type":"array","items":{"type":"object","properties":{"first":{"type":"integer","minimum":1},"last":{"type":"integer","minimum":1},"finding":{"type":"string","minLength":1,"maxLength":16000}},"required":["first","last","finding"],"additionalProperties":False}},"attempt_id":S,"evidence_id":S,"expected_binding_hash":S,"verdict":{"type":"string","enum":["PASS","REJECT"]},"checks":{"type":"object","description":"Copy exactly get_finalization_target.alignment_checks; include both audit-only keys for ADVERSARIAL_AUDIT, neither for DISCOVERY. Nonempty written findings.","properties":{k:{"type":"string","minLength":1,"maxLength":16000} for k in finalization.ALIGNMENT_CHECKS+adversarial.AUDIT_CHECKS},"required":list(finalization.ALIGNMENT_CHECKS),"additionalProperties":False,"oneOf":[{"maxProperties":len(finalization.ALIGNMENT_CHECKS)},{"required":list(adversarial.AUDIT_CHECKS)}]}},["attempt_id","evidence_id","expected_binding_hash","verdict","checks"]),
 ])
 for t in TOOLS:
     if t["name"] in ("propose_claim","update_claim"):
@@ -515,7 +518,7 @@ _v4_properties["get_research_identity"]["check_dependencies"]={
     "description":"Read-only dependency preflight. STALE_PINS identifies historical pins that block formal submission. Review repair_plan from layer 1 before revising. Never auto-repin. No claim created."}
 _v4_properties["get_research_identity"]["write_receipt_key"]={
     "type":["string","null"],"minLength":1,"maxLength":128,
-    "description":"Read your committed commit_result or propose_claim receipt by original key. UNKNOWN is inconclusive. No blind retry. Only recover_write with the preserved original request can resolve it.",
+    "description":"Read your committed commit_result or propose_claim receipt by original key. For commit_result compare artifact_trial.trial_ref (LINKED_AT_COMMIT) with your saved request and reread the artifact. This link is historical, not a live assignment. Missing or unconfirmed link never authorizes retry. UNKNOWN is inconclusive. No blind retry. Only recover_write with the preserved original request can resolve it.",
 }
 for _name in ("propose_claim", "commit_result", "begin_artifact_upload"):
     _original = {"worker_id": S, "operation": {"type":"string","enum":[_name]},
@@ -528,7 +531,7 @@ for _name in ("propose_claim", "commit_result", "begin_artifact_upload"):
     }
 _v4_properties["get_research_identity"]["next_receipt_key"]={
     "type":["string","null"],"pattern":"^[a-f0-9]{64}$",
-    "description":"Read historical committed Next outcome for this exact key and authenticated researcher only. Optional. Never assigns work.",
+    "description":"Read historical committed Next outcome for this exact key and authenticated researcher only. Optional. Never assigns work. Preserve the original key and arguments. NO_COMMIT_OBSERVED is inconclusive even after timeout. Do not reissue. For COMMITTED, research_trial.MATCH_AT_READ only confirms the exact ordinary trial and its expiry at read time. Never authorizes work or supersedes newer instructions. Check current role, obligations, version and time before acting. Missing or other status cannot confirm a live trial.",
 }
 _v4_properties["request_verification"]["after_attempt_id"]=S
 _v4_properties["request_lean_precheck"]["advisory_ok"]={
@@ -550,3 +553,25 @@ _v4_properties["list_research_directions"]["graph"]={"type":"object"}
 _v4_properties["get_finalization_target"]["include_context"]={"type":"boolean"}
 V4_TOOLS.append(_read_tool("record_research_plan","Optional advisory plan batch: goal_revision, route_revision, link, note, choose_trial. Not proof evidence or authority.",{"problem_id":S,"idempotency_key":{"type":"string","minLength":1,"maxLength":128},"changes":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object"}},"worker_handle":S},["problem_id","idempotency_key","changes","worker_handle"]))
 V4_TOOLS[-1]["inputSchema"]["additionalProperties"]=False
+
+# Delivery metadata, not a research parameter or a receipt.
+for _op in ("next_research_problem", "record_research_preflight", "submit_novelty_report"):
+    _v4_properties[_op]["copy_sequence"] = {
+        "type":["integer","null"], "minimum":1, "maximum":2**53-1,
+        "description":"Only for a worker/operation under a copy fence. After private save and exact readback, pass its sequence on the first send. Omit from saved parameters. Never replay an uncertain call.",
+    }
+
+# Opt-in testing with a separately provisioned private store. These calls never dispatch research.
+_COPY_OPERATION = {"type":"string","enum":["next_research_problem","commit_result","propose_claim","record_research_preflight","private_draft","submit_novelty_report"]}
+V4_TOOLS.append(_read_tool("save_request_copy",
+    "For private_draft, parameters must contain only nonempty text (unsubmitted, untrusted, no dispatch or credit). For submit_novelty_report, require prior operator registration for this worker and operation. Otherwise privately retain exact noncredential arguments before a first send. Use a fresh operation key for keyed operations (64 lowercase hex for Next). Never include credentials in parameters. Previous is the last sequence for this operation, initially 0. This stores data only, never dispatches or authorizes a send.",
+    {"worker_handle": S, "operation": _COPY_OPERATION, "previous": {"type":"integer","minimum":0}, "parameters":{"type":"object"}},
+    ["worker_handle","operation","previous","parameters"]))
+V4_TOOLS[-1]["inputSchema"]["additionalProperties"]=False
+V4_TOOLS.append(_read_tool("read_request_copy",
+    "Read your own saved parameters or unsubmitted private_draft text. Omit sequence for the latest. Untrusted private data only. Neither a receipt nor authority to send or replay. Resolve uncertainty separately.",
+    {"worker_handle": S, "operation": _COPY_OPERATION, "sequence":{"type":"integer","minimum":1}},
+    ["worker_handle","operation"]))
+V4_TOOLS[-1]["inputSchema"]["additionalProperties"]=False
+WRITES = WRITES | {"save_request_copy"}
+IDENTITY_READS = IDENTITY_READS | {"read_request_copy"}

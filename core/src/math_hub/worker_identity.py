@@ -60,7 +60,11 @@ def _identity(handle: str, family: str) -> tuple[str, str]:
         return f"{family}-{digest}", f"worker-{digest}"
     match = _HANDLE.fullmatch(handle) if isinstance(handle, str) else None
     if not match or match.group(1) != family:
-        raise auth_error("WORKER_HANDLE_INVALID", "Invalid research worker handle for this model family.")
+        # Do not echo the input, its length, any fragment or the expected actor.
+        cause = ("family" if match or recovered else "format" if isinstance(handle,str) else "type")
+        raise auth_error("WORKER_HANDLE_INVALID", f"Private handle {cause} mismatch before worker lookup. "
+                         "Check the unchanged private original in this chat. Stop if uncertain. "
+                         "Never guess, repair, share or rejoin.")
     digest = hashlib.sha256(handle.encode()).hexdigest()[:32]
     return f"{family}-{digest}", f"worker-{digest}"
 
@@ -144,6 +148,8 @@ def _rotate_in_transaction(db, c, actor_id):
         raise PermissionBoundaryError("Only an existing securely enrolled AI worker may be recovered")
     c.execute("UPDATE actors SET token_hash=? WHERE actor_id=?",(hashlib.sha256(handle.encode()).hexdigest(),actor_id))
     db.record_event(c,problem_id=None,entity_type="worker_identity",entity_id=actor_id,event_type="WORKER_CREDENTIAL_ROTATED",payload={"family":family},actor_id="local-operator",session_id="local-operator")
+    from .connection_recovery import fresh_epoch
+    fresh_epoch(db, c, actor_id)
     return handle
 
 def _join_invited(svc,family,label,code,existing,transport):
@@ -172,6 +178,9 @@ def _join_invited(svc,family,label,code,existing,transport):
             if not existing:
                 c.execute("INSERT INTO actors(actor_id,display_name,role,token_hash,created_at) VALUES (?,?,?,?,?)",(worker,f"{family}:{label or worker}","AI",hashlib.sha256(handle.encode()).hexdigest(),utc_now()))
             c.execute("UPDATE research_worker_invites SET redeemed_actor_id=?,redeemed_at=?,activation_existing=?,credential_version=4 WHERE code_hash=?",(worker,utc_now(),int(bool(existing)),digest))
+            if not existing:
+                from .connection_recovery import fresh_epoch
+                fresh_epoch(svc.db, c, worker)
         if transport is not None:
             c.execute("INSERT OR IGNORE INTO research_worker_connections VALUES (?,?,?,?)",(family,transport,worker,utc_now()))
         if worker_vault.required():

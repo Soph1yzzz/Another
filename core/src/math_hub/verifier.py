@@ -347,31 +347,37 @@ def _checker_source(formal_statement: str, target: str, *, mathlib=False, truste
     return expected_source,checker
 
 
+_META_WORDS = 'run_cmd|run_tac|macro|macro_rules|elab|elab_rules|syntax|declare_syntax_cat|initialize|builtin_initialize|unsafe|set_option|native_decide|opaque|extern|implemented_by|attribute|deriving|notation|infix|infixl|infixr|prefix|postfix|export|instance'.split('|')
+_META_RE = re.compile(r'\b(?:' + '|'.join(map(re.escape, _META_WORDS))
+                      + r')\b|#(?:eval|reduce|exit|compile)|@\s*\[')
+
+
 def _prepare_lean(lean_source, target_declaration, formal_statement, *, module_name="Candidate", permitted_modules=()):
     from .trusted_modules import MODULE_RE
     # None only during dependency discovery. Actual execution requires exact
     # approved imports, never a user-chosen arbitrary module.
     if True:
         policy_source = _mask_comments(lean_source)
-        if re.search(r"\b(?:axiom|constant)\b", policy_source):
+        if ("axiom" in policy_source or "constant" in policy_source) and re.search(r"\b(?:axiom|constant)\b", policy_source):
             raise ValueError("Candidate-local axiom declarations are forbidden")
-        if re.search(r"\b(?:sorry|sorryAx|admit)\b", policy_source):
+        if ("sorry" in policy_source or "admit" in policy_source) and re.search(r"\b(?:sorry|sorryAx|admit)\b", policy_source):
             raise ValueError("sorry, sorryAx and admit are forbidden throughout candidate source")
         if not DECL_NAME_RE.fullmatch(target_declaration):
             raise ValueError("Invalid target declaration identifier")
-        if re.search(r'\b(?:run_cmd|run_tac|macro|macro_rules|elab|elab_rules|syntax|declare_syntax_cat|initialize|builtin_initialize|unsafe|set_option|native_decide|opaque|extern|implemented_by|attribute|deriving|notation|infix|infixl|infixr|prefix|postfix|export|instance)\b|#(?:eval|reduce|exit|compile)|@\s*\[', policy_source):
+        if ('#' in policy_source or '@' in policy_source or any(
+                word in policy_source for word in _META_WORDS)) and _META_RE.search(policy_source):
             raise ValueError("Untrusted metaprogramming/unsafe extensions are not allowed")
         for line in policy_source.splitlines():
-            if re.search(r"\bimport\b",line):
+            if "import" in line and re.search(r"\bimport\b",line):
                 if not re.fullmatch(r"\s*import\s+\S+(?:\s+\S+)*\s*",line):
                     raise ValueError("Only explicit pinned imports are approved")
                 for name in line.split()[1:]:
                     if re.fullmatch(r"(?:Init|Std|Lean|Mathlib)(?:\.[A-Za-z0-9_]+)*",name): continue
                     if MODULE_RE.fullmatch(name) and (permitted_modules is None or name in permitted_modules): continue
                     raise ValueError("Only pinned core, Mathlib and signed declared HubDep modules are approved")
-            if re.match(r"^\s*(?:module|prelude|public|private\s+import)\b",line):
+            if line.lstrip().startswith(("module","prelude","public","private")) and re.match(r"^\s*(?:module|prelude|public|private\s+import)\b",line):
                 raise ValueError("Candidate module header extensions are not approved")
-        expected,checker = _checker_source(formal_statement, target_declaration, trusted_imports=tuple(line.strip() for line in policy_source.splitlines() if re.match(r"^\s*import\s",line)), mathlib=bool(re.search(r"(?m)^\s*import\s+.*\bMathlib(?:\.|\s|$)",policy_source)), module_name=module_name)
+        expected,checker = _checker_source(formal_statement, target_declaration, trusted_imports=tuple(line.strip() for line in policy_source.splitlines() if "import" in line and re.match(r"^\s*import\s",line)), mathlib=bool(re.search(r"(?m)^\s*import\s+.*\bMathlib(?:\.|\s|$)",policy_source)), module_name=module_name)
         return policy_source,expected,checker
 
 
@@ -528,7 +534,7 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
     if backend == "unavailable":
         return LeanRunResult(127, "", "No supported sandbox; verification refused.", "unavailable", unavailable=True)
     validate_memory_tier(memory_mb)
-    from .memory_budget import configured_parallelism, serial_host_floor_mb, bounded_reclaim_mb
+    from .memory_budget import configured_parallelism, serial_host_floor_mb, bounded_reclaim_mb, GUEST_CACHE_MIN_MB
     parallel=configured_parallelism()
     if parallel not in (1,2): raise ValueError("Verifier parallelism must be 1 or 2")
     if memory_mb==16384 and not exclusive:raise ValueError("16 GiB requires explicit exclusive request")
@@ -590,6 +596,16 @@ def _lean_runner_once(lean_source: str, target_declaration: str, timeout_sec: in
                 if memory_mb == 12288 and prior_waits >= 8:
                     gate = STREAM_FLOOR_MB if os.environ.get("MATH_HUB_WSL_CACHE_ADVICE") == "1" else required
                     defer_heavy(seconds=120, memory_mb=memory_mb, minimum_mb=gate)
+                elif (memory_mb == 8192 and advice and
+                      advice[-1].get("status") == "SKIPPED_LOW_OR_UNKNOWN_CACHE" and
+                      type(advice[-1].get("guest_cache_before_mb")) is int and
+                      0 <= advice[-1]["guest_cache_before_mb"] < GUEST_CACHE_MIN_MB and
+                      available is not None and available < required):
+                    # Nothing to reclaim. Avoid spending another job's probe
+                    # while the same pressure persists. Actual recovery lifts
+                    # the tier ceiling immediately, even during this cooldown.
+                    defer_heavy(seconds=CACHE_ADVICE_COOLDOWN_SECONDS,
+                                memory_mb=memory_mb, minimum_mb=required)
                 else:
                     defer_heavy(memory_mb=memory_mb, minimum_mb=required)
                 if memory_mb == 12288 and prior_waits >= 8:
@@ -814,25 +830,32 @@ class TrustedLeanVerifier:
         conn.execute("DELETE FROM verification_retry_state WHERE job_id=?",(job["job_id"],))
         return {"job_id":job["job_id"],"verdict":"STALE","reason":reason}
 
-    def process_next_job(self, *, resource_filter=None, stop_requested=None, tier_ceiling=None) -> dict[str, Any] | None:
-        from . import exclusive_resources
-        predicate = exclusive_resources.selection_filter("verify", resource_filter, tier_ceiling)
+    def _after_modules(self, job):
+        """Discard a superseded lease before launching the expensive sandbox."""
+        def owned(conn):
+            row=conn.execute("SELECT status,started_at FROM verification_jobs WHERE job_id=?",
+                             (job["job_id"],)).fetchone()
+            return row and row["status"]=="RUNNING" and row["started_at"]==job["started_at"]
+
+        superseded={"job_id":job["job_id"],"verdict":"STALE","reason":"Job superseded"}
+        with self.db.read_tx() as conn:
+            if not owned(conn):
+                return superseded
+            if not self._stale_reason(conn, job):
+                return None
+        # As at completion, never retire another generation.
         with self.db.write_tx() as conn:
-            if stop_requested is not None and stop_requested(): return None
-            # One RUNNING lease now executes exactly one sandbox budget stage.
-            # Ownership is fenced by started_at; reclaim only after its full stage deadline plus margin.
-            budgets=_verification_budgets(self.timeout_sec)
-            for index,budget in enumerate(budgets):
-                cutoff=(datetime.now(timezone.utc)-timedelta(seconds=max(900,budget*5+480))).isoformat()
-                conn.execute("""UPDATE verification_jobs SET status='QUEUED',started_at=NULL
-                  WHERE status='RUNNING' AND started_at IS NOT NULL AND started_at<?
-                  AND min(COALESCE((SELECT next_attempt FROM verification_retry_state r WHERE r.job_id=verification_jobs.job_id),0),?)=?""",
-                  (cutoff,len(budgets)-1,index))
-            conn.execute("DELETE FROM verification_retry_state WHERE EXISTS (SELECT 1 FROM verification_jobs j WHERE j.job_id=verification_retry_state.job_id AND j.status IN ('DONE','STALE'))")
-            from . import team
-            focus = team.focus(conn)
-            _install_tier_hint(conn)
-            job = conn.execute(
+            if not owned(conn):
+                return superseded
+            reason=self._stale_reason(conn, job)
+            return self._mark_stale(conn, job, reason) if reason else None
+
+    @staticmethod
+    def _ordered(conn,predicate,params=(),limit=1):
+        from . import team
+        focus = team.focus(conn)
+        _install_tier_hint(conn)
+        return conn.execute(
                 f"""
                 WITH pending AS (
                     SELECT job_id,row_number() OVER
@@ -895,9 +918,42 @@ class TrustedLeanVerifier:
                          -(min(300,60*COALESCE(b.waiting_count,0))
                            +CASE WHEN j.problem_id=? THEN 60 ELSE 0 END)/86400.0,
                          j.created_at, j.job_id
-                LIMIT 1
-                """,(utc_now(),focus)
-            ).fetchone()
+                LIMIT ?
+                """,(utc_now(),*params,focus,limit)
+        )
+
+    def process_next_job(self, *, resource_filter=None, stop_requested=None, tier_ceiling=None, formal_node_endpoint=None, node_pool=None):
+        from . import exclusive_resources
+        predicate = exclusive_resources.selection_filter("verify", resource_filter, tier_ceiling)
+        params=()
+        budgets=_verification_budgets(self.timeout_sec)
+        if node_pool is not None:
+            if (resource_filter!="normal" or formal_node_endpoint is None or self.signing_key is None
+                    or self.runner is not default_lean_runner or budgets[0]!=120):
+                return None
+            from . import formal_node as fn
+            # No Windows tier ceiling. Read from the same ordered set, then
+            # recheck the exact job and all queue gates under BEGIN IMMEDIATE.
+            with self.db.read_tx() as read:
+                if not exclusive_resources.can_claim(read,False):return None
+                if read.execute("SELECT 1 FROM verification_retry_state WHERE ready_at=? LIMIT 1",(fn.HELD,)).fetchone():return None
+                choice=next((row for row in self._ordered(read,predicate+" AND r.next_attempt IS NOT NULL",limit=-1)
+                             if fn.candidate(read,row,formal_node_endpoint,budgets)),None)
+            if choice is None:return None
+            predicate+=" AND j.job_id=? AND r.next_attempt=? AND r.ready_at=? AND r.diagnostics_json=?"
+            params=(choice["job_id"],choice["retry_attempt"],choice["eligible_at"],choice["retry_diagnostics"])
+        with self.db.write_tx() as conn:
+            if stop_requested is not None and stop_requested(): return None
+            # One RUNNING lease now executes exactly one sandbox budget stage.
+            # Ownership is fenced by started_at; reclaim only after its full stage deadline plus margin.
+            for index,budget in enumerate(budgets):
+                cutoff=(datetime.now(timezone.utc)-timedelta(seconds=max(900,budget*5+480))).isoformat()
+                conn.execute("""UPDATE verification_jobs SET status='QUEUED',started_at=NULL
+                  WHERE status='RUNNING' AND started_at IS NOT NULL AND started_at<?
+                  AND min(COALESCE((SELECT next_attempt FROM verification_retry_state r WHERE r.job_id=verification_jobs.job_id),0),?)=?""",
+                  (cutoff,len(budgets)-1,index))
+            conn.execute("DELETE FROM verification_retry_state WHERE EXISTS (SELECT 1 FROM verification_jobs j WHERE j.job_id=verification_retry_state.job_id AND j.status IN ('DONE','STALE'))")
+            job=self._ordered(conn,predicate,params).fetchone()
             if job is None or not exclusive_resources.can_claim(conn,job["exclusive_mb"] is not None):
                 return None
             if stop_requested is not None and stop_requested(): return None
@@ -916,6 +972,11 @@ class TrustedLeanVerifier:
             ).fetchone()
             artifact_dict = dict(artifact) if artifact else None
 
+        if node_pool is not None:
+            return node_pool.submit(self._run_claimed,job_dict,artifact_dict,resource_filter,formal_node_endpoint,True)
+        return self._run_claimed(job_dict,artifact_dict,resource_filter,formal_node_endpoint,False)
+
+    def _run_claimed(self,job_dict,artifact_dict,resource_filter,formal_node_endpoint,node_only):
         from .queue_observe import selected
         selected(self.db,"verify",job_dict["job_id"],resource_filter)
         if artifact_dict is None:
@@ -941,6 +1002,8 @@ class TrustedLeanVerifier:
             )
 
         sqlite_diagnostics=[]
+        dispatch=None
+        from . import formal_node as fn
         try:
             if self.runner is default_lean_runner:
                 budgets=_verification_budgets(self.timeout_sec)
@@ -956,12 +1019,24 @@ class TrustedLeanVerifier:
                 if history and history[-1].get("admission_waits", 0) > 0:
                     memory_kwargs["prior_waits"] = history[-1]["admission_waits"]
                 from .trusted_modules import ModuleCache, imported_modules
-                module_cache=ModuleCache(self.db,self.signing_key)
                 try:
                     names=imported_modules(_mask_comments(artifact_dict["content"]))
                 except ValueError:
                     names=[]
+                def unsent():
+                    with self.db.write_tx() as conn:
+                        result=fn.back(conn,job_dict,"NOT_SENT")
+                        if result["verdict"]=="NOT_SENT":
+                            from .memory_budget import admission_delay
+                            delay=admission_delay(history[-1].get("admission_waits",1))
+                            ready=(datetime.now(timezone.utc)+timedelta(seconds=delay)).isoformat()
+                            conn.execute("""UPDATE verification_retry_state SET ready_at=?
+                                WHERE job_id=? AND diagnostics_json=? AND ready_at<>?""",
+                                (ready,job_dict["job_id"],job_dict["retry_diagnostics"],fn.HELD))
+                        return result
+                if node_only and names:return unsent()
                 if names:
+                    module_cache=ModuleCache(self.db,self.signing_key)
                     try:
                         modules=_resolve_running_modules(self.db,job_dict,lambda conn:
                             module_cache.resolve(conn,job_dict,artifact_dict["content"],_prepare_lean,
@@ -972,6 +1047,9 @@ class TrustedLeanVerifier:
                         modules=None
                         run_result=LeanRunResult(2,"",str(exc),"policy-v2")
                     if modules is not None:
+                        stale=self._after_modules(job_dict)
+                        if stale:
+                            return stale
                         run_result=_lean_runner_once(artifact_dict["content"],job_dict["target_declaration"],budget,job_dict["formal_statement"],
                             modules=modules,cache_namespace=module_cache.namespace,**memory_kwargs)
                         try:
@@ -981,7 +1059,23 @@ class TrustedLeanVerifier:
                             # Cache persistence is optional; the exact proof has
                             # already been checked independently.
                             run_result.diagnostics.append({"stage":"module_cache_attestation_unavailable"})
+                elif (formal_node_endpoint is not None and self.signing_key is not None
+                      and memory_mb==8192 and job_dict["exclusive_mb"] is None
+                      and fn.stage_ok(history,job_dict["retry_attempt"],budgets)
+                      and resource_filter=="normal" and not json.loads(job_dict["dependencies_snapshot_json"])
+                      and fn.matches(artifact_dict,job_dict) and fn.authorized(formal_node_endpoint,job_dict)):
+                    dispatch=formal_node_endpoint
+                    run_result=fn.attempt(self,dispatch,job_dict,artifact_dict["content"],budget,history)
+                    if isinstance(run_result,dict):
+                        if run_result["verdict"]!="NOT_SENT":return run_result
+                        if node_only:return unsent()
+                        dispatch=None
+                        run_result=_lean_runner_once(artifact_dict["content"],job_dict["target_declaration"],budget,job_dict["formal_statement"],**memory_kwargs)
+                    if run_result is None:
+                        with self.db.write_tx() as conn:
+                            return fn.release_running(conn,job_dict)
                 else:
+                    if node_only:return unsent()
                     run_result = _lean_runner_once(artifact_dict["content"], job_dict["target_declaration"], budget, job_dict["formal_statement"],**memory_kwargs)
                 admission, entry = _record_verification_attempt(
                     job_dict, run_result, budget, memory_mb, history
@@ -1004,11 +1098,13 @@ class TrustedLeanVerifier:
             else:
                 run_result = self.runner(artifact_dict["content"], job_dict["target_declaration"], self.timeout_sec)
         except sqlite3.OperationalError as exc:
+            if node_only or dispatch is not None: raise
             # A database failure is not a compiler/verifier judgment.
             backend = "database-unavailable" if _sqlite_contention(exc) else "unavailable"
             message="SQLite database contention" if backend=="database-unavailable" else str(exc)
             run_result = LeanRunResult(127, "", message, backend, unavailable=True)
         except Exception as exc:
+            if node_only or dispatch is not None: raise
             run_result = LeanRunResult(127, "", str(exc), "unavailable", unavailable=True)
 
         allowed_axioms = set(json.loads(job_dict["allowed_axioms_json"]))
@@ -1043,8 +1139,10 @@ class TrustedLeanVerifier:
             verdict=verdict,
             axioms_used=axioms_used,
             unauthorized_axioms=unauthorized,
-            toolchain_version=run_result.toolchain_version,
-            log_excerpt=log_excerpt,
+            toolchain_version=verification_retry.evidence_backend(run_result),
+            log_excerpt=log_excerpt,dispatch=dispatch,
+            node_error=(json.loads(run_result.stderr)["receipt"]["request"]
+                if dispatch is not None and run_result.exit_code==1 else None),
         )
 
     def _persist_retry(self, job_dict, budgets, history, entry, plan, sqlite_diagnostics):
@@ -1075,6 +1173,8 @@ class TrustedLeanVerifier:
         unauthorized_axioms: list[str],
         toolchain_version: str,
         log_excerpt: str,
+        dispatch=None,
+        node_error=None,
     ) -> dict[str, Any]:
         evidence_id = f"ev_{uuid.uuid4().hex[:12]}"
         axioms_used_json = canonical_json(axioms_used)
@@ -1107,6 +1207,13 @@ class TrustedLeanVerifier:
             reason=self._stale_reason(conn,job_dict)
             if reason:
                 return self._mark_stale(conn,job_dict,reason)
+            if dispatch is not None:
+                from . import formal_node as fn
+                # Only accept FAILED from the explicit signed negative variant.
+                negative = verdict=="FAILED" and node_error is not None
+                if (not fn.held(conn,job_dict,node_error) or not fn.current(conn,job_dict,dispatch)
+                        or not (negative or (node_error is None and verdict=="FORMAL_VERIFIED"))):
+                    return fn.release_running(conn,job_dict)
             conn.execute(
                 """
                 INSERT INTO verification_evidence (

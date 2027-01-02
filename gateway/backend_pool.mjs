@@ -1,6 +1,24 @@
 // Separate per-family pools. Only initialization and idle ping may be retried.
 // Captured at HTTP ingress, including body, catalog and idle reconnect time.
 // Do not pass this signal into an in-flight call: execution may already have begun.
+export function transportLimit(configured, queueWaitMs) {
+  // Configured only by the operator after measuring the complete route.
+  if (configured != null && !/^[1-9][0-9]{0,5}$/.test(String(configured)))
+    throw new Error("Invalid Next transport limit");
+  const limit = Number(configured ?? 60000);
+  if (!Number.isSafeInteger(limit) || limit <= queueWaitMs || limit > 300000)
+    throw new Error("Invalid Next transport limit");
+  return limit;
+}
+
+export function nextTimeout(limit, started, now=performance.now(), wall=Date.now()) {
+  if (!Number.isFinite(now) || !Number.isFinite(started) || now < started)
+    throw new Error("Invalid Next transport clock");
+  const timeout = Math.floor(limit - (now - started));
+  if (!Number.isSafeInteger(timeout) || timeout <= 0) throw new Error("Next transport expired before dispatch");
+  return { timeout, until: wall + timeout };
+}
+
 export function dispatchWindow(req, res, budgetMs) {
   const deadline=performance.now()+budgetMs;
   return signal => {
@@ -277,6 +295,7 @@ export function createPoolClass({
         throw e; // never replay an ambiguous call
       } finally {slot.verifiedAtDispatch=false;this.release(slot,!refused);}
     }
+    isBusy(error) { return error instanceof PoolBusy; }
     async metadata() {
       if(this.catalog) return this.catalog;
       if(!this.catalogPromise)this.catalogPromise=this.run(()=>this.catalog).finally(()=>{this.catalogPromise=null;});

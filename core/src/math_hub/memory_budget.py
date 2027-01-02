@@ -199,9 +199,15 @@ def steady_advice_mb(memory_mb, available_mb, parallel=1, *, with_modules=False)
     # to authorize a run: both hosts measure again after the full pass.
     margin = max(0, available_mb - serial_host_floor_mb(memory_mb) - HOST_CACHE_PRESSURE_MB)
     projected = max(min(WARM_FLOOR_MB, margin), available_mb-COLD_GROWTH_MB)
-    # The first plain pass now reserves the same extra 2 GiB as the
-    # post-hash gate. Keep the larger import/retry plan as the upper bound.
-    target = post_hash_floor_mb(memory_mb, with_modules=True) if with_modules else memory_mb
+    # Near admission, ask for more file-cache release during the first
+    # scan too. Taper to the plain plan as measured host headroom grows.
+    # This is only a hint. Both admission checks still use fresh samples.
+    floor = serial_host_floor_mb(memory_mb)
+    target = post_hash_floor_mb(memory_mb)
+    if not with_modules:
+        spare = available_mb - floor
+        extra = max(0, HOST_CACHE_PRESSURE_MB - spare) if spare >= 0 else 0
+        target = min(target, memory_mb + extra)
     return max(0, target + CACHE_HEADROOM_MB - projected) or None
 
 

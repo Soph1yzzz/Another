@@ -32,15 +32,19 @@ def valid_hashes(name, hashes):
             and all(isinstance(v,str) and DIGEST_RE.fullmatch(v) for v in hashes.values()))
 
 
-def resolve_public(conn, job, source, prepare, verify_signature, *, budget=None):
+def resolve_public(conn, job, source, prepare, verify_signature, *, budget=None, fixed=None):
     """Exact signed source DAG, topological order; claims must be declared dependencies."""
+    policy,_,_=prepare(source,job["target_declaration"],job["formal_statement"],permitted_modules=None)
+    return _from_imports(conn,job,imported_modules(policy),prepare,verify_signature,budget=budget,fixed=fixed)
+
+
+def _from_imports(conn,job,names,prepare,verify_signature,**kwargs):
     snapshot=json.loads(job["dependencies_snapshot_json"])
     allowed=set(json.loads(job["allowed_axioms_json"]))
-    policy,_,_=prepare(source,job["target_declaration"],job["formal_statement"],permitted_modules=None)
-    return resolve_public_modules(conn,imported_modules(policy),snapshot,allowed,prepare,verify_signature,budget=budget)
+    return resolve_public_modules(conn,names,snapshot,allowed,prepare,verify_signature,**kwargs)
 
 
-def resolve_public_modules(conn,names,snapshot,allowed,prepare,verify_signature,*,budget=None):
+def resolve_public_modules(conn,names,snapshot,allowed,prepare,verify_signature,*,budget=None,fixed=None):
     """Shared exact module selection; without a parent, result is candidate-only."""
     resolved={}
     visiting=set()
@@ -49,11 +53,20 @@ def resolve_public_modules(conn,names,snapshot,allowed,prepare,verify_signature,
         if len(visiting)+len(resolved)>=32 and name not in resolved:
             raise ValueError("Trusted module closure exceeds 32 modules; split composition")
         digest=name.removeprefix("HubDep_")
-        candidates=conn.execute("""SELECT e.*,length(CAST(a.content AS BLOB)) AS content_size,c.formal_statement,c.formal_status,c.version AS current_version,
+        # New searches remain bounded. An approval points to one exact
+        # witness per module, even if newer witnesses have since arrived.
+        sql="""SELECT e.*,length(CAST(a.content AS BLOB)) AS content_size,c.formal_statement,c.formal_status,c.version AS current_version,
             c.content_hash AS current_claim_hash FROM verification_evidence e
             JOIN artifacts a ON a.artifact_id=e.artifact_id
             JOIN claims c ON c.claim_id=e.claim_id WHERE e.artifact_hash=? AND e.verdict='FORMAL_VERIFIED'
-            AND e.policy_version=4 ORDER BY e.created_at DESC,e.evidence_id DESC"""+(" LIMIT 65" if budget is not None else ""),(digest,))
+            AND e.policy_version=4"""
+        if fixed is not None:
+            if not isinstance(fixed,dict) or not isinstance(fixed.get(name),str):
+                raise ValueError("Missing fixed module evidence")
+            candidates=conn.execute(sql+" AND e.evidence_id=?",(digest,fixed[name]))
+        else:
+            sql+=" ORDER BY e.created_at DESC,e.evidence_id DESC"
+            candidates=conn.execute(sql+(" LIMIT 65" if budget is not None else ""),(digest,))
         selected=None
         for row in candidates:
             if budget is not None:budget(row)
@@ -108,9 +121,10 @@ class ModuleCache:
 
     def resolve(self, conn, job, source, prepare, verify_signature):
         policy,_,_=prepare(source,job["target_declaration"],job["formal_statement"],permitted_modules=None)
-        if imported_modules(policy) and self.signing_key is None:
+        names=imported_modules(policy)
+        if names and self.signing_key is None:
             raise ValueError("Trusted module imports require the real verifier signing key")
-        modules=resolve_public(conn,job,source,prepare,verify_signature)
+        modules=_from_imports(conn,job,names,prepare,verify_signature)
         for m in modules:
             m["cache_hashes"]=self.read_attestation(m["name"],m["cache_key"])
         return modules

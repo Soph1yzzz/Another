@@ -96,8 +96,21 @@ def test_repackaged_formal_and_new_content(hub):
     changed = new_art("theorem lem1 : True := by exact True.intro")
     y, z = complete(hub,p,fc,changed,ar,t,"lem1")
     assert z["evidence_id"] != q["evidence_id"]
-    assert review(hub,y,z,"PASS")["status"] == "WAITING_SEMANTIC_ALIGNMENT"
-    assert review(hub,y,z,"PASS",actor=2)["status"] == "FORMALLY_CERTIFIED"
+    # Changing the formal proof does not erase the prior review of the source.
+    with pytest.raises(ConflictError):
+        review(hub,y,z,"PASS")
+    issues = z["objection_set"]
+    assert issues["count"] == 1
+    def reassess(actor):
+        return f.record_formal_alignment(
+            hub, attempt_id=y, evidence_id=z["evidence_id"],
+            expected_binding_hash=z["binding_hash"], verdict="PASS",
+            checks={k: "checked" for k in f.ALIGNMENT_CHECKS},
+            objection_set=issues, responses=[dict(first=1,last=1,
+                finding="Rechecked the revised proof of True against the original statement.")],
+            **as_(actor))
+    assert reassess(1)["status"] == "WAITING_SEMANTIC_ALIGNMENT"
+    assert reassess(2)["status"] == "FORMALLY_CERTIFIED"
 
 
 def test_ambiguous_history_is_not_reconstructed(hub):

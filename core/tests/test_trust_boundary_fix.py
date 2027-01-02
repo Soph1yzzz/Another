@@ -101,7 +101,9 @@ def test_original_author_noop_review_and_semantic_excluded(hub):
     p=_problem(hub,"author")
     c=hub.propose_claim(problem_id=p,title="A",statement="True",math_result_kind="PROOF_CANDIDATE",**as_(0))["claim_id"]
     hub.commit_result(problem_id=p,claim_id=c,kind="proof",title="A",content="proof",**as_(0))
-    hub.update_claim(claim_id=c,expected_version=1,statement="True",**as_(1))
+    with pytest.raises(PermissionBoundaryError):
+        hub.update_claim(claim_id=c,expected_version=1,statement="True",**as_(1))
+    hub.update_claim(claim_id=c,expected_version=1,statement="True",**as_(0))
     a=hub.commit_result(problem_id=p,claim_id=c,kind="proof",title="A",content="proof",expected_claim_version=2,**as_(1))["artifact_id"]
     t=r.get_lane_target(hub,c,a)["target_hash"]
     def lane(i): return r.record_lane_review(hub,claim_id=c,artifact_id=a,expected_target_hash=t,verdict="ALIGNED",checks={k:"checked" for k in r.CHECKS},**as_(i))

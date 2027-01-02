@@ -244,7 +244,33 @@ def exact(conn, actor, ref, *, history=False):
     return row
 
 
-def link_ref(conn, actor_id, trial_ref, ref_kind, ref_id, *, role='RESULT'):
+def _current_result_task(svc, conn, trial):
+    """Recheck one pinned archive, without allocating work or consulting presence."""
+    from . import finalization, scheduling
+    actor = trial['actor_id']
+    archive = finalization._archive_status(svc, conn, trial['archive_id'], scheduler=True)
+    if archive.get('problem_id') != trial['problem_id']:
+        return False
+    # The original v4 formalization key contained only the action. Its archive
+    # still pins the source and review; require a current formalization task.
+    legacy = (trial['action'] == 'FORMALIZE_OR_RETRY'
+              and trial['task_key'] == canonical_json(['FORMALIZE_OR_RETRY']))
+    for task, eligible in scheduling._tasks(svc, conn, {actor}, prepared_archives=[archive]):
+        if (actor in eligible and task['action'] == trial['action']
+                and (legacy or scheduling._key(task) == trial['task_key'])):
+            return True
+    return False
+
+
+def require_submission_trial(svc, conn, actor, ref, archive_id):
+    # Called before inserting a NEW attempt. The insert itself advances the stage.
+    t = exact(conn, actor, ref)
+    if (t['assignment_kind'] != 'FINAL' or t['action'] != 'FORMALIZE_OR_RETRY'
+            or t['archive_id'] != archive_id or not _current_result_task(svc, conn, t)):
+        raise ConflictError("Formalization trial changed; obtain the current assignment")
+
+
+def link_ref(conn, actor_id, trial_ref, ref_kind, ref_id, *, role='RESULT', svc=None):
     if role not in ('RESULT', 'CITATION'):
         raise ValueError("Invalid reference role")
     t = exact(conn, actor_id, trial_ref)
@@ -266,6 +292,19 @@ def link_ref(conn, actor_id, trial_ref, ref_kind, ref_id, *, role='RESULT'):
     if r['archive_id'] is not None and r['archive_id'] != t['archive_id']:
         raise ConflictError("Reference not in exact trial")
     if role == 'RESULT':
+        if (ref_kind == 'artifact' and t['assignment_kind'] == 'FINAL'
+                and t['action'] != 'SEMANTIC_ALIGNMENT'
+                and (svc is None or not _current_result_task(svc, conn, t))):
+            raise ConflictError("Trial stage or target changed; obtain the current assignment")
+        if t['assignment_kind'] == 'FINAL' and t['action'] == 'SEMANTIC_ALIGNMENT' and ref_kind != 'strategy':
+            # Strategy reports already require an attributed artifact in store_scope.
+            # A live lease alone does not prove that its review is still actionable.
+            from . import scheduling
+            if (ref_kind != 'artifact' or svc is None
+                    or scheduling._alignment_state(svc, conn, t) != 'LIVE'
+                    or conn.execute("SELECT 1 FROM research_dispatch WHERE actor_id=? AND expires_at>?",
+                                    (actor_id, datetime.now(timezone.utc).isoformat())).fetchone()):
+                raise ConflictError("Alignment trial no longer actionable")
         owner = conn.execute(
             "SELECT trial_id FROM v4_trial_ref WHERE ref_kind=? AND ref_id=? AND role='RESULT'",
             (ref_kind, ref_id),
@@ -279,8 +318,8 @@ def link_ref(conn, actor_id, trial_ref, ref_kind, ref_id, *, role='RESULT'):
     return ref_of(t)
 
 
-def link_artifact(conn, actor_id, trial_ref, artifact_id):
-    return link_ref(conn, actor_id, trial_ref, 'artifact', artifact_id)
+def link_artifact(conn, actor_id, trial_ref, artifact_id, *, svc=None):
+    return link_ref(conn, actor_id, trial_ref, 'artifact', artifact_id, svc=svc)
 
 
 def owner_trial_id(conn, ref_kind: str, ref_id: str) -> str | None:
@@ -402,9 +441,21 @@ def response(svc, conn, actor, result, context='off', known_snapshot=None, recei
                 actor_id=actor,
                 session_id='v4-advisory',
             )
-    if not row:
+    if not row or result.get('problem_id') != row['problem_id']:
         return result
-    result['trial_ref'] = ref_of(row)
+    action = result.get('action')
+    if row['assignment_kind'] == 'RESEARCH':
+        if row['action'] != 'RESEARCH' or action not in ('RESEARCH', 'PREFLIGHT'):
+            return result
+    else:
+        from . import scheduling
+        if (row['assignment_kind'] != 'FINAL' or action != row['action']
+                or result.get('archive_id') != row['archive_id']
+                or scheduling._key(result) != row['task_key']):
+            return result
+    ref = ref_of(row)
+    exact(conn, actor, ref)
+    result['trial_ref'] = ref
     if st['mode'] == 'ORDER_ONLY':
         if context == 'brief':
             result['research_context'] = {

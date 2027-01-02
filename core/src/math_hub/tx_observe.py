@@ -14,6 +14,23 @@ _tracked = ContextVar("production_dispatch", default=False)
 _activity = ContextVar("dispatch_activity",default=None)
 
 
+def next_progress(*, idle=None, retry=False, page=None, complete=False):
+    """Bounded diagnostics only. Never infer a receipt from these counters."""
+    info = _activity.get()
+    if info is None or _tool.get() != 'next_research_problem':
+        return
+    if idle is not None:
+        info["next_idle"] = bool(idle)
+    if retry:
+        info["next_retries"] = info.get("next_retries", 0) + 1
+    if page is not None:
+        info["next_pages"] = info.get("next_pages", 0) + 1
+        info["next_cached"] = info.get("next_cached", 0) + len(page)
+        info["next_max_page"] = max(info.get("next_max_page", 0), len(page))
+    if complete:
+        info["next_result_committed"] = True
+
+
 def bind_worker(actor):
     import hashlib
     item=_activity.get()
@@ -98,9 +115,9 @@ def trace_dispatch(meta, name, path):
                 exc.hub_transaction=info["transaction"]
             if track:
                 # Log a fixed category, never copy exception text.
-                code = str(exc).partition(":")[0] if isinstance(exc, ValueError) or type(exc).__name__=="ConflictError" else ""
+                code = str(exc).partition(":")[0] if isinstance(exc, ValueError) or type(exc).__name__ in ("ConflictError","BudgetExpired") else ""
                 if code in {"SEARCH_BUDGET_EXCEEDED","VERIFICATION_SNAPSHOT_CHANGED","NEXT_SNAPSHOT_CHANGED","ARCHIVE_SNAPSHOT_CHANGED","UPLOAD_SNAPSHOT_CHANGED",
-                            "NEXT_PREPARE_BUDGET","NEXT_LANE_BUDGET",
+                            "NEXT_PREPARE_BUDGET","NEXT_LANE_BUDGET","NEXT_ADMISSION_BUDGET",
                             "Upload idempotency conflict","Invalid declaration","Invalid formal statement",
                             "Invalid expected_bytes","Unknown or expired upload","Precheck quota exceeded"}:
                     info["reason"]=code

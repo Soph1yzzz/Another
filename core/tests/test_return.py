@@ -429,6 +429,17 @@ def test_return_when_lease_fails_revalidation(hub, monkeypatch, migrated):
     result = r.next_research_problem(hub, **as_(0))
     assert result["action"] == "RESEARCH" and result["problem_id"] == topic
     with hub.db.read_tx() as db:
+        # An inconclusive lookup keeps the assignment and its original return marker.
+        lease = scheduling.current_assignment(db, IDS[0])
+        assert lease["archive_id"] == aid
+        marker = db.execute("SELECT * FROM formalization_return WHERE actor_id=?", (IDS[0],)).fetchone()
+        assert (marker["archive_id"], marker["assigned_at"]) == (aid, lease["assigned_at"])
+    with hub.db.write_tx() as db:
+        db.execute("UPDATE finalization_dispatch SET expires_at=? WHERE archive_id=?",
+                   ("2000-01-01T00:00:00+00:00", aid))
+    result = r.next_research_problem(hub, **as_(0))
+    assert result["action"] == "RESEARCH" and result["problem_id"] == topic
+    with hub.db.read_tx() as db:
         assert not scheduling.current_assignment(db, IDS[0])
         assert not db.execute("SELECT 1 FROM formalization_return").fetchone()
         assert db.execute("SELECT problem_id FROM research_dispatch WHERE actor_id=?",

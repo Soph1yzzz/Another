@@ -32,29 +32,43 @@ def defer_distant_retry():
     global _large_retry_after
     _large_retry_after = time.monotonic() + 300
 
+# A lower-tier host probe must not erase an outstanding guest hold
+# on a more expensive tier. There are only three heavy tiers.
+_tier_holds = {}
+
+
 def defer_heavy(seconds=30, *, memory_mb=8192, minimum_mb=0):
-    global _heavy_after, _paused_mb, _paused_floor
-    _paused_floor = minimum_mb
-    _paused_mb=memory_mb
-    _heavy_after=time.monotonic()+seconds
+    global _heavy_after, _paused_mb, _paused_floor, _tier_holds
+    now = time.monotonic()
+    with _recovery_lock:
+        holds = {tier: item for tier, item in _tier_holds.items()
+                 if _heavy_after > now and item[0] > now and seconds > 0}
+        if seconds > 0:
+            holds[memory_mb] = (now + seconds, minimum_mb)
+        _tier_holds = holds
+        _paused_mb, _paused_floor = memory_mb, minimum_mb
+        _heavy_after = max((end for end, _ in holds.values()), default=0)
 
 
 def serial_tier_ceiling():
     """A short-lived selection hint, never permission to launch a job."""
     now = time.monotonic()
-    if now >= max(_heavy_after, _large_retry_after):
-        return None
+    with _recovery_lock:
+        if now >= max(_heavy_after, _large_retry_after):
+            return None
+        holds = _tier_holds if now < _heavy_after else {}
     from .memory_budget import (windows_admission, windows_available_mb,
                                 serial_host_floor_mb, MAX_RETRY_GAP_MB)
     available = windows_available_mb()
     distant = (now < _large_retry_after and available is not None and
                available < serial_host_floor_mb(12288) - MAX_RETRY_GAP_MB)
     # None means that a Windows sample cannot release a guest-side hold.
-    if now >= _heavy_after or (_paused_floor is not None and windows_admission(_paused_mb, available)
-                               and available >= _paused_floor):
+    blocked = [mb for mb, (end, floor) in holds.items() if now < end and
+               (floor is None or not windows_admission(mb, available) or available < floor)]
+    if not blocked:
         return 8192 if distant else None
     for tier in (12288, 8192):
-        if tier < _paused_mb and available is not None and available >= serial_host_floor_mb(tier):
+        if tier < min(blocked) and available is not None and available >= serial_host_floor_mb(tier):
             return tier
     return 4096
 

@@ -1,4 +1,5 @@
 """Research novelty is independently assessed, never automatically certified."""
+import hashlib
 import json
 import os
 import uuid
@@ -54,11 +55,49 @@ def _findings(conn,pid,actor,classification,queries,literature_ids,baseline,delt
 def _event(svc,conn,pid,kind,id,actor,session,payload):
     svc.db.record_event(conn,problem_id=pid,entity_type="novelty",entity_id=id,event_type=kind,payload=payload,actor_id=actor,session_id=session)
 
-def record_research_preflight(svc,*,problem_id,classification,queries,literature_ids,baseline,delta,limitations,actor_id,session_id):
+def delivery_id(actor, sequence):
+    stamp = canonical_json(["copy-preflight-v1", actor, sequence]).encode()
+    return "preflight_" + hashlib.sha256(stamp).hexdigest()[:32]
+
+
+def preflight_observation(conn, actor, sequence, params):
+    """Private observation only. Never grants a lease or extends the validity window."""
+    ident = delivery_id(actor, sequence)
+    row = conn.execute("SELECT * FROM novelty_preflights WHERE preflight_id=?", (ident,)).fetchone()
+    events = conn.execute("""SELECT actor_id,problem_id FROM events WHERE entity_id=?
+                          AND event_type='NOVELTY_PREFLIGHT' AND entity_type='novelty' LIMIT 2""",
+                          (ident,)).fetchall()
+    if row is None and not events:
+        return "NOT_OBSERVED"
+    if row is None or len(events) != 1 or row["actor_id"] != actor:
+        return "UNCONFIRMED"
+    pid = row["problem_id"]
+    if params.get("problem_id") != pid or tuple(events[0]) != (actor, pid):
+        return "UNCONFIRMED"
+    try:
+        fields = ("classification","queries","literature_ids","baseline","delta","limitations")
+        if set(params) != {"problem_id", *fields}:
+            return "UNCONFIRMED"
+        exact = _findings(conn, pid, actor, *(params[k] for k in fields), BASELINES)
+        if canonical_json(exact) != row["findings_json"]:
+            return "UNCONFIRMED"
+        problem = _row(conn, pid)
+    except (ConflictError, NotFoundError, ValueError, TypeError, KeyError):
+        return "UNCONFIRMED"
+    return "MATCHED_HISTORY" if problem["version"] == row["problem_version"] else "STALE_HISTORY"
+
+
+def record_research_preflight(svc,*,problem_id,classification,queries,literature_ids,baseline,delta,limitations,actor_id,session_id,_delivery=None):
     with svc.db.write_tx() as conn:
         p=_row(conn,problem_id)
         f=_findings(conn,problem_id,actor_id,classification,queries,literature_ids,baseline,delta,limitations,BASELINES)
-        id="preflight_"+uuid.uuid4().hex
+        if _delivery is None:
+            id="preflight_"+uuid.uuid4().hex
+        else:
+            # Existing primary key and transaction: a duplicate cannot refresh the 7-day window.
+            id = delivery_id(actor_id, _delivery)
+            if conn.execute("SELECT 1 FROM novelty_preflights WHERE preflight_id=?", (id,)).fetchone():
+                raise ConflictError("Preflight copy already recorded; inspect status, do not resend.")
         conn.execute("INSERT INTO novelty_preflights VALUES (?,?,?,?,?,?)",(id,problem_id,p["version"],actor_id,canonical_json(f),utc_now()))
         _event(svc,conn,problem_id,"NOVELTY_PREFLIGHT",id,actor_id,session_id,{"classification":classification})
         return {"preflight_id":id,"classification":classification,"next_action":"next_research_problem","note":"Known/uncertain results may be explored but never represented as established novelty."}
@@ -70,10 +109,13 @@ def _target(svc,conn,claim_id,artifact_id,expected_target_hash):
     from .trust_provenance import authors
     return t,h,authors(conn,claim_id,t["claim"]["version"],artifact_id)
 
+def report_authors(target):
+    return {target["author_actor_id"], target["artifact"]["actor_id"]}
+
 def submit_novelty_report(svc,*,claim_id,artifact_id,expected_target_hash,classification,queries,literature_ids,baseline,delta,limitations,actor_id,session_id):
     with svc.db.write_tx() as conn:
         t,h,authors=_target(svc,conn,claim_id,artifact_id,expected_target_hash)
-        if actor_id not in {t["author_actor_id"],t["artifact"]["actor_id"]}: raise PermissionBoundaryError("Only a current proof/claim author submits its novelty report")
+        if actor_id not in report_authors(t): raise PermissionBoundaryError("Only a current proof/claim author submits its novelty report")
         pid=t["problem"]["problem_id"]
         pre=current_preflight(conn,pid)
         if not pre: raise ConflictError("Current research preflight required")
@@ -117,7 +159,9 @@ def assessment(conn,h):
     excluded=authors(conn,r["claim_id"],art["claim_version"],r["artifact_id"])|{r["actor_id"]}
     reviews=[_decode(x) for x in conn.execute("SELECT * FROM novelty_reviews WHERE report_id=? ORDER BY created_at,review_id",(r["report_id"],)) if x["actor_id"] not in excluded]
     for x in reviews: x["review_relationship"]=review_relationship(r["actor_id"],x["actor_id"])
-    classes={report["findings"]["classification"],*(x["findings"]["classification"] for x in reviews)}
+    # Keep conflicting historical observations, even if a new exclusion removes an affirmative vote.
+    classes={report["findings"]["classification"],*(json.loads(x[0])["classification"] for x in
+        conn.execute("SELECT findings_json FROM novelty_reviews WHERE report_id=?",(r["report_id"],)))}
     pre=conn.execute("SELECT * FROM novelty_preflights WHERE preflight_id=?",(r["preflight_id"],)).fetchone()
     return {"status":"REVIEWED" if reviews else "AWAITING_INDEPENDENT_REVIEW","classification":next(iter(classes)) if reviews and len(classes)==1 else "UNCERTAIN","agreement":bool(reviews) and len(classes)==1,"certified_novel":False,"report":report,"reviews":reviews,"preflight":_decode(pre)}
 

@@ -10,6 +10,7 @@ import uuid
 from .db import canonical_json, sha256_text, utc_now
 from .models import ConflictError, NotFoundError, PermissionBoundaryError
 from .trusted_profile import current_profile
+from .trust_provenance import ProvenanceError, ProvenanceLimit
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS v4_goal (
@@ -615,7 +616,7 @@ def record_research_plan(svc, problem_id, idempotency_key, changes, actor_id, se
 
 def _unresolved_objections(c, where_sql, args, budget=None) -> list[dict]:
     rows = c.execute(
-        f"""SELECT n.* FROM v4_note n
+        f"""SELECT n.note_id FROM v4_note n
             WHERE {where_sql} AND n.kind='OBJECTION'
               AND NOT EXISTS (SELECT 1 FROM v4_note w WHERE w.parent_note_id=n.note_id AND w.kind='WITHDRAW')
             ORDER BY n.created_at, n.note_id""",
@@ -718,7 +719,11 @@ def derive_link_a(c, link: dict, e_info: dict, budget: ReadBudget, *, input_cont
             'apply_review_ids': [],
         }
 
-    excluded = _link_authors(c,link)
+    try:
+        excluded = _link_authors(c,link)
+    except (ProvenanceError, ProvenanceLimit):
+        # Hold this link only. Keep reading any exact, unwithdrawn dissent.
+        excluded = None
 
     reviews = c.execute(
         """SELECT n.* FROM v4_note n
@@ -732,8 +737,6 @@ def derive_link_a(c, link: dict, e_info: dict, budget: ReadBudget, *, input_cont
     verdicts = set()
     for r in reviews:
         budget.add_candidate()
-        if r['author_id'] in excluded:
-            continue
         try:
             refs = json.loads(r['refs_json'])
         except (TypeError, ValueError):
@@ -742,8 +745,15 @@ def derive_link_a(c, link: dict, e_info: dict, budget: ReadBudget, *, input_cont
             refs=_apply_binding(c,link,refs,{},None)
         except (ValueError,ConflictError,NotFoundError,TypeError,KeyError):
             continue
-        if refs['evidence_id']!=e_info.get('evidence_id'):continue
-        if e_info['E']=='REVIEWED_ONLY':
+        if refs['verdict']=='APPLICABLE':
+            if excluded is None or r['author_id'] in excluded:continue
+        # An unpinned objection concerns this exact application, including
+        # its route, ordinal and substitution. Later evidence cannot resolve
+        # it. Positive reviews still require the currently selected evidence.
+        unpinned_dissent = (refs['verdict'] in ('INAPPLICABLE','MISSING_CONDITION')
+                            and refs['evidence_id'] is None and not refs.get('original_review_ids'))
+        if not unpinned_dissent and refs['evidence_id']!=e_info.get('evidence_id'):continue
+        if not unpinned_dissent and e_info['E']=='REVIEWED_ONLY':
             pins=refs.get('original_review_ids',[])
             if not pins or len(pins)!=len(set(pins)) or not set(pins)<=set(e_info['original_review_ids']):continue
         if input_context is None:
@@ -754,6 +764,9 @@ def derive_link_a(c, link: dict, e_info: dict, budget: ReadBudget, *, input_cont
         valid_reviews.append(r['note_id'])
         verdicts.add(refs['verdict'])
 
+    if excluded is None:
+        return {'A': 'DISPUTED' if valid_reviews else 'UNREVIEWED',
+                'objection_ids': [], 'apply_review_ids': valid_reviews, 'provenance_hold': True}
     if not valid_reviews:
         return {'A': 'UNREVIEWED', 'objection_ids': [], 'apply_review_ids': []}
     if len(verdicts) > 1:
@@ -791,6 +804,8 @@ def derive_goal_state(svc, c, g: dict, budget: ReadBudget, trusted_cache: dict, 
             'apply_review_ids': a_info['apply_review_ids'],
             'objection_ids': a_info['objection_ids'],
         }
+        if a_info.get('provenance_hold'):
+            entry['provenance_hold'] = True
         if e_info.get('evidence_id'):
             entry['evidence_id'] = e_info['evidence_id']
         if e_info.get('original_review_ids'):
@@ -932,10 +947,9 @@ def derive_route_eaj(svc, c, r: dict, budget: ReadBudget, trusted_cache: dict) -
     else:
         valid_j = []
         stale_j = False
+        dissent_hold = False
         for jr in join_reviews:
             budget.add_candidate()
-            if jr['author_id']==r['author_id']:
-                continue
             try:
                 jrefs = json.loads(jr['refs_json'])
             except (TypeError, ValueError):
@@ -950,11 +964,15 @@ def derive_route_eaj(svc, c, r: dict, budget: ReadBudget, trusted_cache: dict) -
                 # Only its own pinned basis matters, not later related links.
                 basis_ref=jrefs.get('connection_basis',{})
                 try:
-                    if 'link_id' in basis_ref and jr['author_id'] in _link_authors(c,_connection(c,r,basis_ref)):
-                        continue
+                    if 'link_id' in basis_ref:
+                        # Recheck the pinned basis. A change of eligibility
+                        # cannot withdraw a recorded rejection.
+                        _link_authors(c,_connection(c,r,basis_ref))
                 except (ValueError,ConflictError,NotFoundError,KeyError,TypeError):
-                    stale_j=True;continue
+                    dissent_hold=True;continue
                 valid_j.append('REJECTED')
+                continue
+            if jr['author_id']==r['author_id']:
                 continue
             pinned_aids=jrefs.get('apply_review_ids',[])
             if (not all_inputs_ready or len(pinned_aids)!=len(inputs) or len(set(pinned_aids))!=len(inputs)
@@ -975,7 +993,7 @@ def derive_route_eaj(svc, c, r: dict, budget: ReadBudget, trusted_cache: dict) -
                 stale_j=True;continue
             valid_j.append('REVIEWED')
 
-        if 'REJECTED' in valid_j and 'REVIEWED' in valid_j:
+        if dissent_hold or ('REJECTED' in valid_j and 'REVIEWED' in valid_j):
             j_state = 'DISPUTED'
         elif 'REJECTED' in valid_j:
             j_state = 'REJECTED'

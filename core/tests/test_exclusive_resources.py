@@ -104,7 +104,9 @@ def test_verification_exclusive_retry_immutable_and_no_promotion(hub,monkeypatch
     with hub.db.write_tx() as c:c.execute("update verification_retry_state set ready_at='2000-01-01T00:00:00+00:00'")
     r=v.TrustedLeanVerifier(HubDatabase(hub.db.db_path),secret=b"test").process_next_job(resource_filter="exclusive")
     assert r["verdict"]=="UNVERIFIABLE" and r["job_id"]==j
-    assert calls[0]==calls[-1] and calls[0][1]==dict(memory_mb=16384,exclusive=True)
+    assert calls[0][0] == calls[-1][0]
+    assert calls[0][1] == dict(memory_mb=16384, exclusive=True)
+    assert calls[-1][1] == dict(memory_mb=16384, exclusive=True, prior_waits=1)
     assert w.process_next_job() is None
     with hub.db.read_tx() as c:assert er.health(c)["active"]==0
 

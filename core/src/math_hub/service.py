@@ -39,6 +39,15 @@ def _parse_iso(ts: str) -> datetime:
     return datetime.fromisoformat(ts)
 
 
+def write_request_hash(fields):
+    """Same historical arguments for initial writes and offline comparison."""
+    return sha256_text(canonical_json({
+        k: v for k, v in fields.items()
+        if k not in {"self", "conn", "idempotency_key", "session_id", "_recover"}
+        and not (k in {"attachments","upload_id","trial_ref","composition_check"} and v is None)
+    }))
+
+
 class ResearchHubService(_ClaimDependencies, _ServiceReads):
     def __init__(
         self,
@@ -64,7 +73,8 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
         if row:
             if row["operation"] != operation or row["actor_id"] != actor_id:
                 raise ConflictError("Idempotency key belongs to a different operation or actor.")
-            stored = json.loads(row["response_json"])
+            from .recovery_binding import unpack
+            stored, _ = unpack(row["response_json"], idempotency_key, operation, actor_id)
             if stored.get("request_hash") != request_hash:
                 raise ConflictError("Idempotency key reused for different or legacy request.")
             return stored["result"]
@@ -81,12 +91,13 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
     ) -> None:
         if not idempotency_key:
             return
+        from .recovery_binding import pack
         conn.execute(
             """
             INSERT INTO idempotency_keys (idempotency_key, operation, actor_id, response_json, created_at)
             VALUES (?, ?, ?, ?, ?)
             """,
-            (idempotency_key, operation, actor_id, canonical_json({"request_hash": request_hash, "result": response}), utc_now()),
+            (idempotency_key, operation, actor_id, pack(idempotency_key, operation, actor_id, request_hash, response), utc_now()),
         )
 
     def _reap_expired_leases(
@@ -415,8 +426,7 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
         # Validate enum
         MathResultKind(math_result_kind)
         # Compute the historical fingerprint before introducing local variables.
-        request_hash = sha256_text(canonical_json({k: v for k, v in locals().items()
-                                                   if k not in {"self", "conn", "idempotency_key", "session_id", "_recover"}}))
+        request_hash = write_request_hash(locals())
         prepared = []
         def prepare(conn):
             # Replays must not depend on the current dependency graph.
@@ -606,7 +616,13 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
             )
             new_kind = math_result_kind if math_result_kind is not None else row["math_result_kind"]
 
-            if current_version != int(expected_version):
+            origin=conn.execute("SELECT actor_id FROM claim_revisions WHERE claim_id=? AND version=1",(claim_id,)).fetchone()
+            if not origin:
+                raise ConflictError("Unknown original author")
+            foreign=actor_id!=origin[0]
+            if current_version==int(expected_version) and foreign and not branch_on_conflict:
+                raise PermissionBoundaryError("Only the first author may revise; submit an explicit branch")
+            if current_version != int(expected_version) or foreign:
                 if not branch_on_conflict:
                     raise ConflictError(
                         f"CAS conflict on claim {claim_id}: expected v{expected_version}, current v{current_version}."
@@ -702,6 +718,7 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
                         "original_claim_id": claim_id,
                         "expected_version": expected_version,
                         "current_version": current_version,
+                        "version": 1, "math_result_kind": new_kind,
                         "branch_id": branch_id,
                     },
                     actor_id=actor_id,
@@ -807,10 +824,13 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
             invalidated_dependents = sorted(affected - {claim_id})
             for dep_id in invalidated_dependents:
                 conn.execute("UPDATE claims SET formal_status='REVERIFY_REQUIRED', alignment_status='UNVERIFIED', updated_at=? WHERE claim_id=?", (now, dep_id))
+            from .trust_decisions import revoke
             for cid in affected:
                 conn.execute("DELETE FROM verification_retry_state WHERE job_id IN (SELECT job_id FROM verification_jobs WHERE claim_id=? AND status IN ('QUEUED','RUNNING'))",(cid,))
                 conn.execute("UPDATE verification_jobs SET status='STALE',finished_at=? WHERE claim_id=? AND status IN ('QUEUED','RUNNING')",(now,cid))
-                conn.execute("UPDATE problems SET solved_claim_id=NULL, solved_claim_version=NULL, progress_status='EXPLORING', publication_status='INTERNAL', publication_approved_by=NULL WHERE solved_claim_id=?", (cid,))
+                for target in conn.execute("SELECT problem_id FROM problems WHERE solved_claim_id=?",(cid,)).fetchall():
+                    for purpose in ("solve","publish"):
+                        revoke(self,conn,target[0],purpose,"CLAIM_REVISED")
 
             self.db.record_event(
                 conn,
@@ -820,6 +840,7 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
                 event_type="CLAIM_UPDATED",
                 payload={
                     "version": next_version,
+                    "math_result_kind": new_kind,
                     "formal_status": new_formal_status,
                     "invalidated_dependents": invalidated_dependents,
                 },
@@ -835,8 +856,7 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
                 "invalidated_dependents": invalidated_dependents,
             }
             from . import finalization
-            for p in conn.execute("SELECT problem_id FROM problems WHERE solved_claim_id IS NOT NULL OR publication_status='APPROVED'").fetchall():
-                finalization._revoke_if_invalid(self,conn,p["problem_id"])
+            finalization._revoke_if_invalid(self,conn,row["problem_id"])
             self._save_idempotency(conn, idempotency_key, "update_claim", actor_id, resp, request_hash)
             return resp
 
@@ -990,7 +1010,7 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
             raise ValueError("Invalid budget_spent")
         if lease_id is None and (fencing_token is not None or budget_spent):
             raise LeaseError("Budget consumption requires a lease")
-        request_hash = sha256_text(canonical_json({k: v for k, v in locals().items() if k not in {"self", "conn", "idempotency_key", "session_id", "_recover"} and not (k in {"attachments","upload_id","trial_ref","composition_check"} and v is None)}))
+        request_hash = write_request_hash(locals())
         from .auto_lean import canonical_kind
         kind = canonical_kind(kind)
         with composition_preflight(self,locals()) as prepared, self.db.write_tx() as conn:
@@ -1136,7 +1156,7 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
             linked_trial_id = None
             if trial_ref is not None:
                 from .v4_trials import link_artifact
-                resp["trial_ref"] = link_artifact(conn, actor_id, trial_ref, artifact_id)
+                resp["trial_ref"] = link_artifact(conn, actor_id, trial_ref, artifact_id, svc=self)
                 linked_trial_id = resp["trial_ref"]["trial_id"]
             from . import v4_trials
             if v4_trials.active(conn):
@@ -1272,16 +1292,36 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
                     raise ConflictError("Unexpected automatic verification binding")
                 if binding.get("purpose")=="FORMAL":
                     from . import finalization
-                    state=finalization._evaluate(self,conn,binding["attempt_id"])
+                    work=finalization._Evaluation()
+                    prepared=finalization._attempt(self,conn,binding["attempt_id"],trusted_cache=work)
+                    options={}
+                    state=finalization._evaluate(self,conn,binding["attempt_id"],prepared=prepared,
+                                                 trusted_cache=work,review_options=options)
                     if state["status"]=="WAITING_SOURCE_DEPENDENCY_CERTIFICATION":
                         raise ConflictError("Current signed proof retained. Resolve source dependencies before retrying.")
                 rows=conn.execute("""SELECT j.* FROM verification_jobs j WHERE j.claim_id=? AND j.claim_version=?
                     AND j.artifact_id=? AND j.artifact_hash=? AND j.target_declaration=? AND j.claim_hash=?
                     AND j.formal_statement=? AND j.dependencies_snapshot_json=? AND j.allowed_axioms_json=?
-                    AND j.status IN ('QUEUED','RUNNING') ORDER BY j.created_at DESC,j.job_id DESC""",
+                    ORDER BY j.created_at DESC,j.job_id DESC""",
                     (claim_id,claim["version"],artifact_id,art["content_hash"],target_declaration,claim["content_hash"],
                      claim["formal_statement"],dep_snapshot_json,prob["allowed_axioms_json"]))
-                existing=next((j for j in rows if v4_order.same_binding(conn,j,binding)),None)
+                # An unreadable same-input request is neither a new job nor
+                # permission to treat the old one as an unrelated exploration.
+                from .finalization import _Evaluation
+                admission=_Evaluation()
+                existing=None
+                for j in rows:
+                    admission.add_candidate()
+                    if v4_order.same_binding(conn,j,binding,required=True) and j["status"] in ("QUEUED","RUNNING"):
+                        existing=j
+                        break
+                # Keep idempotent reuse of a live job. For an existing proof under
+                # objection, a new request must also pass the current review route.
+                if not existing and binding.get("purpose")=="FORMAL" and state.get("objection_warning"):
+                    plan=finalization._review_route(self,conn,state,options["candidates"],prepared,work)
+                    if not plan or not plan.get("reverify") or plan["target_declaration"]!=target_declaration:
+                        reason=(plan or {}).get("reverify_reason","RETAIN_SIGNED_EVIDENCE")
+                        raise ConflictError("Reverification on hold: "+reason+". Read get_finalization_target.")
             else:
                 if after_attempt_id is not None:raise ConflictError("v4 migration required")
                 existing=conn.execute("""SELECT j.* FROM verification_jobs j WHERE j.claim_id=? AND j.claim_version=?
@@ -1457,7 +1497,9 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
                     dep = read_one(conn,"SELECT version,content_hash FROM claims WHERE claim_id=?", (dep_id,))
                     if dep is None or dep["version"] != expected["version"] or dep["content_hash"] != expected["hash"]:
                         effective = "STALE"
-            except (ConflictError, NotFoundError):
+            except (ConflictError, NotFoundError) as exc:
+                from .trust_evaluation import Incomplete
+                if isinstance(exc,Incomplete): raise
                 effective = "STALE"
         if effective=="FORMAL_VERIFIED" and row.get("policy_version")==3: effective="REVERIFY_REQUIRED"
         return {
@@ -1621,7 +1663,10 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
                 (alignment_status, notes, human_actor_id, now, claim_id),
             )
             if alignment_status != AlignmentStatus.SUFFICIENT.value:
-                conn.execute("UPDATE problems SET solved_claim_id=NULL, solved_claim_version=NULL, progress_status='EXPLORING', publication_status='INTERNAL', publication_approved_by=NULL WHERE solved_claim_id=?", (claim_id,))
+                from .trust_decisions import revoke
+                for target in conn.execute("SELECT problem_id FROM problems WHERE solved_claim_id=?",(claim_id,)).fetchall():
+                    for purpose in ("solve","publish"):
+                        revoke(self,conn,target[0],purpose,"OWNER_ALIGNMENT_WITHDRAWN")
             self.db.record_event(
                 conn,
                 problem_id=claim["problem_id"],
@@ -1675,12 +1720,20 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
             finalization._revoke_if_invalid(self,conn,problem_id)
             return {"problem_id": problem_id, "novelty_status": novelty_status}
 
+    def preview_decision(self, *, problem_id, purpose, attempt_id, human_actor_id, claim_world_first=False):
+        from .trust_decisions import prepare
+        with self.db.read_tx() as conn:
+            self._require_human(conn,human_actor_id)
+            return prepare(self,conn,problem_id,purpose,human_actor_id,attempt_id,claim_world_first)
+
     def mark_problem_solved(
         self,
         *,
         problem_id: str,
         claim_id: str,
         human_actor_id: str,
+        attempt_id: str | None = None,
+        expected_basis_hash: str | None = None,
     ) -> dict[str, Any]:
         """Certify original problem resolution ONLY if all orthogonal gates pass."""
         with self.db.write_tx() as conn:
@@ -1693,7 +1746,11 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
                 raise NotFoundError(f"Claim {claim_id} not found for problem {problem_id}.")
 
             from . import finalization
-            final_gate = finalization.require_certification(self, conn, problem_id, claim_id, require_dual=True)
+            from . import trust_decisions
+            preview=trust_decisions.prepare(self,conn,problem_id,"solve",human_actor_id,attempt_id)
+            final_gate=next(n for n in preview["basis"]["nodes"] if n["attempt_id"]==attempt_id)
+            if final_gate["formal_id"]!=claim_id or preview["basis_sha256"]!=expected_basis_hash:
+                raise CertificationError("Wrong or stale solution basis")
 
             # Gate 1: Math result kind cannot be merely computational or conditional
             if claim["math_result_kind"] not in (
@@ -1769,20 +1826,8 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
                     problem_id,
                 ),
             )
-            self.db.record_event(
-                conn,
-                problem_id=problem_id,
-                entity_type="problem",
-                entity_id=problem_id,
-                event_type="PROBLEM_SOLVED_CERTIFIED",
-                payload={
-                    "claim_id": claim_id,
-                    "claim_version": int(claim["version"]),
-                    "evidence_id": valid_ev["evidence_id"],
-                },
-                actor_id=human_actor_id,
-                session_id="human-cli",
-            )
+            trust_decisions.save(self,conn,preview,expected_basis_hash,dict(
+                claim_id=claim_id,claim_version=int(claim["version"]),evidence_id=valid_ev["evidence_id"]))
             return {
                 "problem_id": problem_id,
                 "solved_claim_id": claim_id,
@@ -1798,6 +1843,7 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
         claim_world_first: bool = False,
         attempt_id: str | None = None,
         expected_binding_hash: str | None = None,
+        expected_basis_hash: str | None = None,
     ) -> dict[str, Any]:
         with self.db.write_tx() as conn:
             self._require_human(conn, human_actor_id)
@@ -1807,7 +1853,8 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
             if prob is None:
                 raise NotFoundError(f"Problem not found: {problem_id}")
             from . import finalization
-            finalization.approve(self, conn, problem_id, human_actor_id, claim_world_first, attempt_id, expected_binding_hash)
+            from . import trust_decisions
+            preview=finalization.approve(self, conn, problem_id, human_actor_id, claim_world_first, attempt_id, expected_binding_hash,expected_basis_hash)
             if claim_world_first and prob["novelty_status"] != NoveltyStatus.POTENTIALLY_NOVEL_WITHIN_SCOPE.value:
                 raise CertificationError(
                     f"Cannot claim world-first novelty when novelty_status={prob['novelty_status']!r}."
@@ -1821,16 +1868,7 @@ class ResearchHubService(_ClaimDependencies, _ServiceReads):
                 """,
                 (PublicationStatus.APPROVED.value, human_actor_id, now, problem_id),
             )
-            self.db.record_event(
-                conn,
-                problem_id=problem_id,
-                entity_type="problem",
-                entity_id=problem_id,
-                event_type="PUBLICATION_APPROVED",
-                payload={"claim_world_first": claim_world_first},
-                actor_id=human_actor_id,
-                session_id="human-cli",
-            )
+            trust_decisions.save(self,conn,preview,expected_basis_hash,dict(claim_world_first=claim_world_first))
             return {
                 "problem_id": problem_id,
                 "publication_status": PublicationStatus.APPROVED.value,

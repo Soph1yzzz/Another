@@ -6,17 +6,34 @@ import re
 from .memory_budget import MEMORY_TIERS
 
 
-def _mask_comments(source):
-    if re.search(r"\u00ab[^\u00bb]*(?:/-|--|\x22)[^\u00bb]*\u00bb|\br#+\x22",source): raise ValueError("Ambiguous Lean lexical constructs not allowed by verification policy")
-    out=list(source); i=0; depth=0; quoted=False
+# Only these tokens can leave the normal, unquoted lexer state.
+_LEAN_SPECIAL = re.compile(r"""['"«]|/-|--|!["]""")
+
+
+def _mask_comments(source, *, spans=None):
+    # Optional lexical boundaries for authorship comparison only.
+    # The verifier always receives the original length-preserving mask.
+    if ("«" in source or '#"' in source) and re.search(r"\u00ab[^\u00bb]*(?:/-|--|\x22)[^\u00bb]*\u00bb|\br#+\x22",source): raise ValueError("Ambiguous Lean lexical constructs not allowed by verification policy")
+    # Defer the full character array until an actual comment is reached.
+    out=None; i=0; depth=0; quoted=False
     while i<len(source):
+        if not depth and not quoted:
+            token = _LEAN_SPECIAL.search(source, i)
+            if token is None:
+                break
+            i = token.start()
         if depth:
             if source.startswith("/-",i): out[i:i+2]="  "; depth+=1; i+=2; continue
-            if source.startswith("-/",i): out[i:i+2]="  "; depth-=1; i+=2; continue
+            if source.startswith("-/",i):
+                out[i:i+2]="  "; depth-=1; i+=2
+                if not depth and spans is not None: spans.append((start, i, False))
+                continue
             if source[i]!="\n":out[i]=" "
         elif quoted:
             if source[i]=="\\":i+=2;continue
-            if source[i]=='"':quoted=False
+            if source[i]=='"':
+                quoted=False
+                if spans is not None: spans.append((start, i+1, True))
         elif source[i]=="'" and (i==0 or not (source[i-1].isalnum() or source[i-1] in "_'")):
             # Lean apostrophe suffixes are identifiers; standalone apostrophes
             # must be complete character tokens, not string delimiters.
@@ -32,16 +49,29 @@ def _mask_comments(source):
                 else:j+=1
             else:j+=1
             if j>=len(source) or source[j]!="'":raise ValueError("Ambiguous Lean character literal")
+            if spans is not None: spans.append((i, j+1, True))
             i=j+1;continue
+        elif spans is not None and source[i]=="«":
+            end=source.find("»",i+1)
+            if end<0:raise ValueError("Unterminated quoted identifier")
+            spans.append((i, end+1, True))
+            i=end+1;continue
         elif source.startswith('!"',i):raise ValueError("Interpolated Lean strings are not permitted")
-        elif source[i]=='"':quoted=True
-        elif source.startswith("/-",i):out[i:i+2]="  ";depth=1;i+=2;continue
+        elif source[i]=='"':start=i;quoted=True
+        elif source.startswith("/-",i):
+            if out is None:out=list(source)
+            start=i;out[i:i+2]="  ";depth=1;i+=2;continue
         elif source.startswith("--",i):
-            while i<len(source) and source[i]!="\n":out[i]=" ";i+=1
+            start=i
+            end=source.find("\n", i)
+            i=len(source) if end<0 else end
+            if out is None:out=list(source)
+            out[start:i]=" "*(i-start)
+            if spans is not None: spans.append((start, i, False))
             continue
         i+=1
     if depth or quoted:raise ValueError("Unterminated Lean comment or string")
-    return "".join(out)
+    return source if out is None else "".join(out)
 
 
 def initial_memory_tier(source, resource_filter, *,

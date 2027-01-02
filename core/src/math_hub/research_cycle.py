@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from .db import canonical_json, sha256_text, utc_now
 from .models import ConflictError, NotFoundError, PermissionBoundaryError
-from .trust_provenance import MAX_DEPENDENCY_NODES
+from .trust_provenance import MAX_DEPENDENCY_NODES, ProvenanceError, ProvenanceLimit
 from .worker_identity import review_relationship
 from . import research_governance as governance
 from . import lane_reads as _lane_reads
@@ -21,13 +21,13 @@ from .snapshot_reads import (
     next_rows as _next_rows,
     read_scope as _read_scope,
     read_budget, check_budget,
-    row as _row,
+    row as _row, ARTIFACT, lane_rows,
 )
 
 
 def _target(svc, conn, claim_id, artifact_id, *, full_attachments=True,budget=None,revision_cache=None,pin_stats=None,repair_offset=0):
     c = _row(conn, "SELECT * FROM claims WHERE claim_id=?", (claim_id,))
-    a = _row(conn, "SELECT * FROM artifacts WHERE artifact_id=?", (artifact_id,))
+    a = _row(conn, ARTIFACT, (artifact_id,))
     if c is None or a is None:
         raise NotFoundError("Claim or artifact not found")
     if a["claim_id"] != claim_id or a["claim_version"] != c["version"] or a["problem_id"] != c["problem_id"]:
@@ -137,6 +137,8 @@ def request_lane_review(svc, *, claim_id, artifact_id, expected_target_hash, dis
             raise PermissionBoundaryError("Only a revision or artifact author may request its review")
         if disposition=="PROOF_CANDIDATE" and t["claim"]["math_result_kind"] not in ("PROOF_CANDIDATE","COUNTEREXAMPLE_CANDIDATE"):
             raise ConflictError("Proof or counterexample candidate required")
+        from .trust_provenance import authors as provenance
+        provenance(conn,claim_id,t["claim"]["version"],artifact_id)
         old=conn.execute("SELECT * FROM lane_queue WHERE target_hash=?",(h,)).fetchone()
         if old and old["disposition"]!=disposition:
             raise ConflictError("Review disposition is immutable")
@@ -146,7 +148,7 @@ def request_lane_review(svc, *, claim_id, artifact_id, expected_target_hash, dis
         # Keep the original assignment for electorate membership; dispatch can move it.
         return {"target_hash":h,"status":"QUEUED","next_action":"next_research_problem"}
 
-def _queue_entries(svc,conn,*,include_archived=True,target_cache=None,revision_cache=None,page=None):
+def _queue_entries(svc,conn,*,include_archived=True,target_cache=None,revision_cache=None,page=None,current_authors=None):
     if include_archived:
         sql="SELECT q.*, (SELECT min(a.archive_id) FROM research_archives a WHERE a.target_hash=q.target_hash) AS joined_archive FROM lane_queue q"
     else:
@@ -161,7 +163,8 @@ def _queue_entries(svc,conn,*,include_archived=True,target_cache=None,revision_c
     sql += " ORDER BY q.created_at,q.target_hash"
     if page is not None:
         sql += " LIMIT ? OFFSET ?"
-    for row in conn.execute(sql, args):
+    rows = conn.execute(sql, args)
+    for row in (lane_rows(conn, rows) if revision_cache is not None else rows):
         check_budget()
         q=dict(row)
         archived=q.pop("joined_archive")
@@ -175,8 +178,25 @@ def _queue_entries(svc,conn,*,include_archived=True,target_cache=None,revision_c
         if h!=q["target_hash"]:
             yield {**q,"status":"STALE"},set()
             continue
+        try:
+            entry = _lane_reads.review_entry(conn, q, t, h)
+        except (ProvenanceError, ProvenanceLimit) as exc:
+            # Preserve pagination for listings. No entry, even with an empty
+            # exclusion set, may reach the dispatcher for a held target.
+            if page is not None:
+                reason = "WORK_LIMIT" if isinstance(exc, ProvenanceLimit) else "INCOMPLETE_PROVENANCE"
+                yield {**q, "status":"ON_HOLD", "reason":reason}, None
+            continue
         if target_cache is not None: target_cache[h]=t
-        yield _lane_reads.review_entry(conn, q, t, h)
+        if current_authors is not None:
+            current_authors[h]=novelty.report_authors(t)|{q["requested_by"]}
+        # Only current authors can submit this report. Earlier writers
+        # are excluded from reviewing but do not owe a report in Next.
+        # Keep the complete exclusion set for every review and archive.
+        if not include_archived and entry[0]["status"] == "NOVELTY_REPORT_REQUIRED":
+            yield entry[0], novelty.report_authors(t)
+        else:
+            yield entry
 
 def list_lane_queue(svc, problem_id=None, limit=100, offset=0):
     with svc.db.read_tx() as conn:
@@ -278,6 +298,18 @@ def read_research_archive(svc, archive_id, view="full", offset=None, limit=12000
 
 _NEXT_RECEIPT_OP = "next_research_problem/v1"
 
+def worker_key(actor, raw):
+    return "wk_" + sha256_text(actor + "\0" + raw)
+
+
+def next_key(scoped):
+    return "next_v1_" + scoped[3:]
+
+
+def next_hash(context="off", known_snapshot=None, received_offer_id=None):
+    return sha256_text(canonical_json([context,known_snapshot,received_offer_id]))
+
+
 def _as_next_receipt(result):
     return {"receipt_status":"COMMITTED","historical_not_live_assignment":True,
             "instruction":"This is a historical committed result, not a current action, lease renewal or permission. Do not execute it as a new assignment.",
@@ -289,26 +321,61 @@ def _read_next_receipt(conn, *, actor_id, key):
         return {"receipt_status":"NO_COMMIT_OBSERVED"}
     if row["operation"]!=_NEXT_RECEIPT_OP or row["actor_id"]!=actor_id:
         raise PermissionBoundaryError("Receipt unavailable")
-    return _as_next_receipt(json.loads(row["response_json"])["result"])
+    from .recovery_binding import unpack
+    receipt, bound = unpack(row["response_json"], key, _NEXT_RECEIPT_OP, actor_id)
+    result = receipt["result"]
+    reply = _as_next_receipt(result)
+    if result.get("action") == "RESEARCH":
+        reply["research_trial"] = _research_trial_at_read(conn, actor_id, result, bound)
+    return reply
+
+
+def _research_trial_at_read(conn, actor_id, result, bound):
+    """Snapshot of this exact ordinary trial only. No new work or renewal."""
+    from . import v4_trials
+    if not bound or not result.get("trial_ref"):
+        return {"status": "UNCONFIRMED"}
+    try:
+        trial = v4_trials.exact(conn, actor_id, result["trial_ref"])
+    except (ConflictError, NotFoundError):
+        return {"status": "NOT_CURRENT"}
+    except (ValueError, OverflowError):
+        return {"status": "UNCONFIRMED"}
+    if (trial["assignment_kind"] != "RESEARCH" or trial["action"] != "RESEARCH"
+            or trial["problem_id"] != result.get("problem_id")
+            or trial["target_key"] != trial["problem_id"]):
+        return {"status": "UNCONFIRMED"}
+    if team.enabled() or "election_id" in result:
+        election = team.latest(conn)
+        if (not team.enabled() or not election or election["status"] != "SELECTED"
+                or election["election_id"] != result.get("election_id")
+                or election["problem_id"] != trial["problem_id"]):
+            return {"status": "NOT_CURRENT"}
+    lease = conn.execute(
+        "SELECT expires_at FROM research_dispatch WHERE actor_id=? AND problem_id=?",
+        (actor_id, trial["problem_id"])).fetchone()
+    if not lease or lease["expires_at"] != trial["expires_at"]:
+        return {"status": "UNCONFIRMED"}
+    return {"status": "MATCH_AT_READ", "expires_at": trial["expires_at"]}
 
 def read_next_receipt(svc, *, actor_id, raw_key):
     import re
     if not re.fullmatch(r"[a-f0-9]{64}",raw_key) or not re.fullmatch(r"(gpt|neon)-[a-f0-9]{32}",actor_id):
         raise PermissionBoundaryError("Scoped Next receipt required")
-    key="next_v1_"+sha256_text(actor_id+"\0"+raw_key)
+    key=next_key(worker_key(actor_id, raw_key))
     with svc.db.read_tx() as conn:
         conn.execute("PRAGMA query_only=ON")
         return _read_next_receipt(conn,actor_id=actor_id,key=key)
 
-def next_research_problem(svc, *, actor_id, session_id, context="off", known_snapshot=None, received_offer_id=None, idempotency_key=None):
+def next_research_problem(svc, *, actor_id, session_id, context="off", known_snapshot=None, received_offer_id=None, idempotency_key=None, _check_next=None):
     from . import v4_trials
     from . import archive_cache
     if idempotency_key is not None:
         import re
         if not re.fullmatch(r"wk_[a-f0-9]{64}",idempotency_key) or not re.fullmatch(r"(gpt|neon)-[a-f0-9]{32}",actor_id):
             raise PermissionBoundaryError("Scoped Next key required")
-        idempotency_key="next_v1_"+idempotency_key[3:]
-    request_hash=sha256_text(canonical_json([context,known_snapshot,received_offer_id])) if idempotency_key else None
+        idempotency_key=next_key(idempotency_key)
+    request_hash=next_hash(context,known_snapshot,received_offer_id) if idempotency_key else None
     if idempotency_key:
         with svc.db.read_tx() as conn:
             cached=svc._check_idempotency(conn,idempotency_key,_NEXT_RECEIPT_OP,actor_id,request_hash)
@@ -318,21 +385,75 @@ def next_research_problem(svc, *, actor_id, session_id, context="off", known_sna
     # Only the version-fenced publish callback may expose the prepared entries.
     prepared_lane=None
     import time
-    # No whole-archive scans or bulk cache replacement under the writer.
+    # Stage only reproducible hints. Publish once inside the final assignment transaction.
     # Use only a single transaction's advisory summaries. The actual
     # candidate and author exclusions still pass _retrievable at dispatch.
     prepared_archives = None
-    deadline = time.monotonic()+35
+    from contextlib import ExitStack
+    from . import next_admission
+    from .tx_observe import next_progress
+    started = time.monotonic()
+    from . import next_window
+    window = next_window.Window(started)
+    deadline = window.deadline
+    admitted = False
+    idle = None
+    preparations = 0
+    pending = None
+    checked_focus=None
+    sweep=None
+    from .snapshot_reads import parse_scope
     def prepare(conn):
-        with read_budget(conn, deadline), _read_scope(conn):
-            return _next_preparation.scan(
-                svc, conn, actor_id, deadline,
-                queue_entries=_queue_entries, pending_review=_pending_review,
-            )
+        nonlocal preparations, pending
+        window.begin_pass()
+        pending = None
+        from .trust_decisions import rejected_decisions, prepare_sweep
+        if not team.enabled():
+            # Solo dispatch still computes its own live queue under the writer.
+            plan = None if collaboration.inbox(conn,actor_id) else prepare_sweep(svc,conn,None,deadline)
+            return (None, []),None,plan
+        # A discarded snapshot must drop its rows even when the next plan is light.
+        pending = archive_cache.NextWarm() if admitted else None
+        with read_budget(conn, deadline), _read_scope(conn, advisory=pending):
+            # Recheck every snapshot. Never wait with an open read transaction.
+            light = None if admitted else _next_preparation.light_plan(conn,actor_id)
+            if not admitted and light is None:
+                raise next_admission.NeedSlot()
+            preparations += 1
+            if preparations > 1:
+                next_progress(retry=True)
+            focus=team.focus(conn)
+            confirmed=focus and not any(rejected_decisions(svc,conn,focus))
+            # An immediate result-save can invalidate another worker's
+            # speculative read. Stop wasting time on the abandoned snapshot.
+            # This hint never accepts a plan, commits, or retries a mutation.
+            version = next_admission.version_hint(idle)
+            next_probe = time.monotonic() + 0.05
+            def changed():
+                nonlocal next_probe
+                if version is None or time.monotonic() < next_probe:
+                    return False
+                next_probe = time.monotonic() + 0.05
+                return next_admission.version_hint(idle) not in (None, version)
+            if pending is not None:
+                pending.changed = changed
+            try:
+                plan=light if light is not None else _next_preparation.scan(
+                    svc, conn, actor_id, deadline,
+                    queue_entries=_queue_entries, pending_review=_pending_review,
+                    changed=changed,
+                )
+            except _next_preparation.Invalidated:
+                # prepared_write_tx checks data_version on the SAME read
+                # connection under BEGIN IMMEDIATE. No mutation has run.
+                return None
+        # Leave the main read budget before installing a local deadline.
+        sweep_plan=prepare_sweep(svc,conn,focus,deadline) if plan[1] else None
+        return plan,focus if confirmed else None,sweep_plan
 
     def publish(conn,prepared):
-        nonlocal prepared_lane,prepared_archives
-        prepared_lane,plan=prepared
+        nonlocal prepared_lane,prepared_archives,checked_focus,sweep
+        (prepared_lane,plan),checked_focus,sweep=prepared
         if plan:
             key,prepared_archives=plan
             if key is None:
@@ -342,32 +463,110 @@ def next_research_problem(svc, *, actor_id, session_id, context="off", known_sna
             if time.monotonic()>deadline or key!=archive_cache.policy_key(svc,conn):
                 raise ConflictError("NEXT_SNAPSHOT_CHANGED: no new assignment")
     staged=[]
-    safe_publish=(lambda conn,p:staged.append(p)) if idempotency_key else publish
-    tx = (svc.db.prepared_write_tx(prepare,safe_publish,retries=2,require_prepared=True)
-          if team.enabled() else svc.db.write_tx())
-    with tx as conn:
+    def safe_publish(conn,p):
+        if p is None:
+            raise ConflictError("NEXT_SNAPSHOT_CHANGED: read invalidated")
+        if idempotency_key:
+            staged.append(p)
+        else:
+            publish(conn,p)
+
+    def transaction():
+        staged.clear()
+        return svc.db.prepared_write_tx(prepare,safe_publish,
+            retries=2 if team.enabled() else 0,
+            require_prepared=team.enabled(),retry_spread_ms=350,
+            read_until=deadline if admitted else None)
+    with ExitStack() as stack:
+        stack.enter_context(parse_scope())
+        try:
+            conn = stack.enter_context(transaction())
+        except next_admission.NeedSlot:
+            idle=stack.enter_context(next_admission.slot(svc.db, deadline))
+            admitted = True
+            if idempotency_key or _check_next:
+                with svc.db.read_tx() as check:
+                    if _check_next:
+                        _check_next(check)
+                    if idempotency_key:
+                        cached=svc._check_idempotency(check,idempotency_key,_NEXT_RECEIPT_OP,actor_id,request_hash)
+                        if cached is not None:
+                            return _as_next_receipt(cached)
+            conn = stack.enter_context(transaction())
+        tail_start = time.monotonic()
+        if _check_next:
+            _check_next(conn)
         if idempotency_key:
             cached=svc._check_idempotency(conn,idempotency_key,_NEXT_RECEIPT_OP,actor_id,request_hash)
             if cached is not None:
                 return _as_next_receipt(cached)
             if staged:
                 publish(conn,staged[0])
+        if team.enabled() and time.monotonic() >= deadline:
+            raise ConflictError("NEXT_PREPARE_BUDGET: no new assignment")
+        # After identity, receipt, snapshot and policy checks, BEFORE domain
+        # changes. The ordinary invalidation triggers apply even in this tx.
+        # No extra commit. Any later failure rolls back the entire publication.
+        if pending is not None and pending.rows:
+            policy = archive_cache.policy_key(svc,conn)
+            if any(row[1] != policy for row in pending.rows):
+                raise ConflictError("NEXT_SNAPSHOT_CHANGED: mixed archive policies")
+            # Only optional work yields to the remaining time budget.
+            tick = time.monotonic()
+            count = window.publish_count(pending.rows, tick)
+            if count:
+                archive_cache._publish(conn, pending.rows[:count])
+            if time.monotonic() >= deadline:
+                raise ConflictError("NEXT_PREPARE_BUDGET: no new assignment")
+        # A stale saved solution must not permanently suppress new work.
+        # Only explicit write operations may apply a confirmed revocation.
+        from .trust_decisions import reconcile, apply_sweep
+        focus=team.focus(conn) if team.enabled() else None
+        # A data_version mismatch discarded the speculative result. Recheck
+        # any possible withdrawal inside the writer before recording it.
+        if focus and focus!=checked_focus:
+            reconcile(svc,conn,focus)
+        apply_sweep(svc,conn,sweep)
         now=datetime.now(timezone.utc)
+        if isinstance(prepared_archives, _next_preparation.HandoffOnly) and conn.execute(
+                "SELECT 1 FROM finalization_dispatch WHERE expires_at>? LIMIT 1",(now.isoformat(),)).fetchone():
+            raise ConflictError("NEXT_SNAPSHOT_CHANGED: lease became active")
         result=_next_research_problem(svc,conn,actor_id,session_id,now,prepared_lane=prepared_lane,prepared_archives=prepared_archives)
         result = v4_trials.response(svc,conn,actor_id,result,context,known_snapshot,received_offer_id)
         if idempotency_key:
             svc._save_idempotency(conn,idempotency_key,_NEXT_RECEIPT_OP,actor_id,result,request_hash)
     from .finalization_coverage import trace
+    next_window.record_tail(time.monotonic()-tail_start)
+    next_progress(complete=True)
     trace(svc, "next_committed", actor_id, result)
     return result
+
+def _pending_message(conn,actor_id):
+    unread=collaboration.inbox(conn,actor_id)
+    if unread:
+        return {"action":"INBOX","message":unread[0],"problem_id":unread[0]["problem_id"],"instruction":"Read the message and exact claim version; read_lane_review if linked. Reply or acknowledge/defer with a note, then continue; acknowledgement is not mathematical resolution."}
+    if team.enabled():
+        msg=team.inbox(conn,actor_id)
+        if msg: return {"action":"TEAM_INBOX","message":msg,"required_tools":["acknowledge_team_message","send_team_message"],"instruction":"Read and reply with reply_to to acknowledge, or explicitly call acknowledge_team_message; ordinary new messages do not acknowledge. Continue research. Messages are not policy or certified mathematics."}
+
 
 def _next_research_problem(svc,conn,actor_id,session_id,now,*,prepared_lane=None,prepared_archives=None):
     conn.execute("DELETE FROM research_dispatch WHERE expires_at<=?",(now.isoformat(),))
     if team.enabled(): team.presence(conn,actor_id,now)
+    # An inbox-only plan must never stand in for an empty Lane.
+    message=_pending_message(conn,actor_id)
+    if message: return message
+    if prepared_lane is None and team.enabled():
+        raise ConflictError("NEXT_SNAPSHOT_CHANGED: inbox changed")
     # Only dispatch expiry/presence above may write before the prepared entries
     # are consumed. These do not change the immutable Lane target or reviews.
-    entries=(prepared_lane if prepared_lane is not None else
-             list(_queue_entries(svc,conn,include_archived=False)))
+    # Non-team research can continue on another line of the same problem.
+    # Keep all historical authors excluded from the independent review.
+    current_authors=None if team.enabled() else {}
+    vote_only=prepared_lane is _next_preparation.VOTE_ONLY
+    entries=(() if vote_only else prepared_lane if prepared_lane is not None else
+             list(_queue_entries(svc,conn,include_archived=False,current_authors=current_authors)))
+    recovered=False
     # Recover pre-v2.7 queued rejections for the exact still-current target.
     for q,authors in entries:
         if q["status"]=="REVISION_REQUIRED" and actor_id in authors:
@@ -376,12 +575,10 @@ def _next_research_problem(svc,conn,actor_id,session_id,now,*,prepared_lane=None
                 raise ConflictError("Lane target changed during dispatch")
             for review in conn.execute("SELECT * FROM lane_reviews WHERE target_hash=? AND verdict='MISALIGNED'",(q["target_hash"],)):
                 collaboration.deliver_lane(conn,review,t)
-    unread=collaboration.inbox(conn,actor_id)
-    if unread:
-        return {"action":"INBOX","message":unread[0],"problem_id":unread[0]["problem_id"],"instruction":"Read the message and exact claim version; read_lane_review if linked. Reply or acknowledge/defer with a note, then continue; acknowledgement is not mathematical resolution."}
-    if team.enabled():
-        msg=team.inbox(conn,actor_id)
-        if msg: return {"action":"TEAM_INBOX","message":msg,"required_tools":["acknowledge_team_message","send_team_message"],"instruction":"Read and reply with reply_to to acknowledge, or explicitly call acknowledge_team_message; ordinary new messages do not acknowledge. Continue research. Messages are not policy or certified mathematics."}
+                recovered=True
+    if recovered:
+        message=_pending_message(conn,actor_id)
+        if message: return message
     waiting=False
     for pending in list(conn.execute("SELECT * FROM research_rounds WHERE decision='PENDING' ORDER BY opened_at")):
         pending=governance.finish(svc,conn,pending,now)
@@ -397,6 +594,8 @@ def _next_research_problem(svc,conn,actor_id,session_id,now,*,prepared_lane=None
     if election and election["status"] in ("PROPOSING","VOTING"):
         agenda=team.dispatch(svc,conn,actor_id,now)
         if agenda and agenda["action"] in ("TEAM_PROPOSE","TEAM_VOTE"): return agenda
+    if vote_only:
+        raise ConflictError("NEXT_SNAPSHOT_CHANGED: vote changed")
     if team.enabled():
         focus=team.focus(conn)
         challenge=scheduling.closure_assignment(conn,focus,actor_id,now) if focus else None
@@ -407,7 +606,8 @@ def _next_research_problem(svc,conn,actor_id,session_id,now,*,prepared_lane=None
             return {"action":"NOVELTY_REPORT",**q,"expected_target_hash":q["target_hash"],"instruction":"Complete preflight if needed, search and submit exact-target novelty report; then call next_research_problem."}
         if q["status"]=="READY" and (actor_id in authors or any(r["reviewer_actor_id"]==actor_id for r in q["reviews"])):
             return {"action":"ARCHIVE_READY",**q,"required_tools":["archive_research"],"expected_target_hash":q["target_hash"],"instruction":"Call archive_research with the exact target, review ID and disposition; then next_research_problem."}
-        if actor_id in authors and q["status"] in ("QUEUED","REVIEW_RECEIVED","NOVELTY_REVIEW_REQUIRED"):
+        if (actor_id in authors and q["status"] in ("QUEUED","REVIEW_RECEIVED","NOVELTY_REVIEW_REQUIRED")
+                and (current_authors is None or actor_id in current_authors.get(q["target_hash"],authors))):
             avoid.add(q["problem_id"])
     # Prefer proof work only on a currently selected, actionable team topic.
     # Mandatory inbox/votes/closure/own submission obligations ran above.
@@ -430,6 +630,8 @@ def _next_research_problem(svc,conn,actor_id,session_id,now,*,prepared_lane=None
             return resume
         pending_return=conn.execute(
             "SELECT 1 FROM formalization_return WHERE actor_id=?", (actor_id,)).fetchone() is not None
+    if team.enabled():
+        scheduling.release_obsolete_alignment(svc,conn,actor_id,now)
     preferred_task=None
     # Check preflight once before either optional dispatch path. If it is
     # due, only a revalidated existing lease may delay it.
@@ -498,4 +700,3 @@ def _next_research_problem(svc,conn,actor_id,session_id,now,*,prepared_lane=None
     if novelty.enabled() and not novelty.current_preflight(conn,row["problem_id"]):
         return {"action":"PREFLIGHT","problem_id":row["problem_id"],"instruction":"Before allocating research, read the original source and search current known bounds, equivalent terminology and related papers. Record your actual queries, add_literature citations with checked sections, then record_research_preflight and call next_research_problem."}
     return {"action":"RESEARCH","problem_id":row["problem_id"],"instruction":"Read state and prior archives; search research knowledge and list directions if relevant. Coordinate distinct work keys. Record useful strategy findings; evolve new conjectures only when mathematically worthwhile. Explore freely and prioritize generalization and mathematical value. Archive only after lane review by another researcher ID, then vote on continued research. Any GPT or Neon worker may propose or review."}
-

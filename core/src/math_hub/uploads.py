@@ -10,11 +10,16 @@ MAX_BYTES = 2 * 1024 * 1024
 MAX_CHUNK = 24 * 1024
 TTL = 86400
 
+# Only sealing and resolving need the full payload. SQLite length(BLOB)
+# returns its byte count, including embedded NULs and multibyte characters.
+_STATUS_FIELDS = "upload_id,problem_id,expected_bytes,expected_sha256,expires_at,artifact_id,length(data) AS size"
 
-def _row(conn, upload_id, actor_id):
+
+def _row(conn, upload_id, actor_id, *, payload=False):
     if not isinstance(upload_id, str) or not upload_id:
         raise ValueError("Unknown or expired upload")
-    row = conn.execute("SELECT * FROM artifact_uploads WHERE upload_id=? AND actor_id=?",
+    fields = _STATUS_FIELDS + (",data" if payload else "")
+    row = conn.execute(f"SELECT {fields} FROM artifact_uploads WHERE upload_id=? AND actor_id=?",
                        (upload_id, actor_id)).fetchone()
     if row is None or row["expires_at"] <= time.time():
         raise ValueError("Unknown or expired upload")
@@ -22,7 +27,7 @@ def _row(conn, upload_id, actor_id):
 
 
 def _status(row):
-    return {"upload_id": row["upload_id"], "next_offset": row["expected_bytes"] if row["artifact_id"] else len(row["data"]),
+    return {"upload_id": row["upload_id"], "next_offset": row["expected_bytes"] if row["artifact_id"] else row["size"],
             "expected_bytes": row["expected_bytes"], "expected_sha256": row["expected_sha256"],
             "artifact_id": row["artifact_id"], "max_chunk_bytes": MAX_CHUNK}
 
@@ -71,7 +76,7 @@ def begin_artifact_upload(svc, *, actor_id, session_id, problem_id, idempotency_
                          (actor_id,idempotency_key,now))
         if not conn.execute("SELECT 1 FROM problems WHERE problem_id=?", (problem_id,)).fetchone():
             raise NotFoundError(f"Problem not found: {problem_id}")
-        prior = conn.execute("SELECT * FROM artifact_uploads WHERE actor_id=? AND idempotency_key=?",
+        prior = conn.execute(f"SELECT {_STATUS_FIELDS} FROM artifact_uploads WHERE actor_id=? AND idempotency_key=?",
                              (actor_id,idempotency_key)).fetchone()
         if prior:
             if recovering and prior["expires_at"] <= now:
@@ -153,7 +158,7 @@ def seal_artifact_upload(svc, *, actor_id, session_id, upload_id, expected_offse
     if type(expected_offset) is not int or not 1<=expected_offset<=MAX_BYTES:
         raise ValueError("Invalid final offset")
     with svc.db.write_tx() as conn:
-        row=_row(conn,upload_id,actor_id)
+        row=_row(conn,upload_id,actor_id,payload=True)
         if row["artifact_id"]:
             raise ValueError("Upload already committed")
         data=row["data"]
@@ -168,7 +173,7 @@ def seal_artifact_upload(svc, *, actor_id, session_id, upload_id, expected_offse
 
 
 def resolve(conn, *, upload_id, actor_id, problem_id):
-    row = _row(conn,upload_id,actor_id)
+    row = _row(conn,upload_id,actor_id,payload=True)
     if row["artifact_id"] or row["problem_id"] != problem_id:
         raise ValueError("Upload already committed or belongs to another problem")
     data = row["data"]

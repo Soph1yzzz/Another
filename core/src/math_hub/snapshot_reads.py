@@ -11,6 +11,10 @@ from .models import ConflictError
 _deadline = ContextVar("queue_read_deadline", default=None)
 
 
+class BudgetExpired(ConflictError):
+    """Only the local read deadline elapsed."""
+
+
 class _Expired(Exception):
     pass
 
@@ -25,7 +29,8 @@ def check_budget():
 def read_budget(conn, deadline=None):
     """Bound speculative work only. Remove the handler before a write or rollback."""
     if deadline is None:
-        deadline = time.monotonic() + 35
+        from .next_window import Window
+        deadline = Window(time.monotonic()).deadline
         message = "QUEUE_READ_BUDGET: request a smaller page"
     else:
         message = "NEXT_PREPARE_BUDGET: no new assignment"
@@ -34,32 +39,60 @@ def read_budget(conn, deadline=None):
         return time.monotonic() >= deadline
 
     if expired():
-        raise ConflictError(message)
+        raise BudgetExpired(message)
     conn.set_progress_handler(expired, 2000)
     token = _deadline.set(deadline)
     try:
         yield
         if expired():
-            raise ConflictError(message)
+            raise BudgetExpired(message)
     except _Expired as exc:
-        raise ConflictError(message) from exc
+        raise BudgetExpired(message) from exc
     except sqlite3.OperationalError as exc:
         if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT and expired():
-            raise ConflictError(message) from exc
+            raise BudgetExpired(message) from exc
         raise
     finally:
         _deadline.reset(token)
         conn.set_progress_handler(None, 0)
 
 
-# Only raw SQLite rows from a single read-only preparation or listing.
+# Bounded inputs and pure parsing products for one query-only snapshot.
 # Never cache trust decisions or carry rows into a retry or write transaction.
 next_rows = ContextVar("next_rows", default=None)
 
 
+class ParseMemo:
+    """Exact strings only. No rows, connections or trust evaluations."""
+    def __init__(self):
+        self.proofs = {}
+        self.proof_bytes = 0
+
+
+_parser = ContextVar('next_lexical_memo', default=None)
+
+
 @contextmanager
-def read_scope(conn):
-    token = next_rows.set((conn, {}, {}, [0]) if conn.in_transaction and
+def parse_scope():
+    # Same synchronous Next only. No query, policy outcome, or identity.
+    token = _parser.set(ParseMemo())
+    try:
+        yield
+    finally:
+        _parser.reset(token)
+
+
+class _ReadCache:
+    def __init__(self, advisory):
+        self.parser = _parser.get() or ParseMemo()
+        self.facts = {}
+        self.fact_bytes = 0
+        self.advisory = advisory
+
+
+@contextmanager
+def read_scope(conn, *, advisory=None):
+    token = next_rows.set((conn, {}, {}, [0], _ReadCache(advisory)) if conn.in_transaction and
                            conn.execute("PRAGMA query_only").fetchone()[0] else None)
     try:
         yield
@@ -80,6 +113,64 @@ def _remember(scope, rows, key, result):
     if size <= 65536 and scope[3][0] + size <= limit:
         scope[3][0] += size
         rows[key] = result
+
+
+# Only these exact single-PK lookups are eligible. Never synthesize
+# absence, a review list, a dependency verdict or a dispatch decision.
+ARTIFACT = "SELECT * FROM artifacts WHERE artifact_id=?"
+SOURCE = """SELECT archive_id,status,problem_id,claim_id,artifact_id,target_hash,review_id
+        FROM research_archives INDEXED BY idx_archive_source_refs WHERE archive_id=?"""
+REVIEW = "SELECT * FROM lane_reviews WHERE review_id=?"
+
+
+def _warm(conn, sql, ids):
+    scope = next_rows.get()
+    if scope is None or scope[0] is not conn:
+        return
+    cache = scope[1]
+    if len(cache) >= 16384 or scope[3][0] >= 20 * 1024 ** 2:
+        return
+    field = {ARTIFACT: "artifact_id", SOURCE: "archive_id", REVIEW: "review_id"}[sql]
+    keys = dict.fromkeys(i for i in ids if isinstance(i, str) and (sql, (i,)) not in cache)
+    if not 2 <= len(keys) <= 64:
+        return
+    check_budget()
+    query = sql.removesuffix("=?") + " IN (" + ",".join("?" * len(keys)) + ")"
+    # Oversized content still follows the ordinary point lookup.
+    if sql == ARTIFACT:
+        query += " AND length(CAST(content AS BLOB))<=32768"
+    for hit in conn.execute(query, tuple(keys)):
+        check_budget()
+        if hit[field] in keys:
+            _remember(scope, cache, (sql, (hit[field],)), hit)
+
+
+def lane_rows(conn, rows):
+    from itertools import islice
+    scope = next_rows.get()
+    if scope is None or scope[0] is not conn:
+        yield from rows
+        return
+    iterator = iter(rows)
+    while page := list(islice(iterator, 64)):
+        # Even pages producing no eligible Lane entries can be expensive.
+        changed = getattr(scope[4].advisory, "changed", None)
+        if changed is not None and changed():
+            from .next_preparation import Invalidated
+            raise Invalidated()
+        _warm(conn, ARTIFACT, (q["artifact_id"] for q in page if not q["joined_archive"]))
+        yield from page
+
+
+def warm_sources(conn, ids):
+    scope = next_rows.get()
+    if scope is None or scope[0] is not conn:
+        return
+    keys = tuple(ids)
+    _warm(conn, SOURCE, keys)
+    refs = [scope[1].get((SOURCE, (key,))) for key in keys]
+    _warm(conn, ARTIFACT, (r["artifact_id"] for r in refs if r is not None))
+    _warm(conn, REVIEW, (r["review_id"] for r in refs if r is not None))
 
 
 def row(conn, sql, args):
@@ -117,6 +208,33 @@ def rows(conn, sql, args):
             scope[3][0]+=size
             cache[key]=result
     return result
+
+
+def recurring(conn, sql, args):
+    """Cache a complete short query, or stream everything on overflow."""
+    check_budget()
+    scope = next_rows.get()
+    if scope is None or scope[0] is not conn:
+        yield from conn.execute(sql, args)
+        return
+    key = ("recurring", sql, args)
+    cache = scope[1]
+    if key in cache:
+        yield from cache[key]
+        return
+    buf = []
+    size = 512
+    for item in conn.execute(sql, args):
+        yield item
+        if buf is not None:
+            size += 128 + sum(map(sys.getsizeof, item))
+            if size > 256 * 1024 or len(buf) >= 256:
+                buf = None
+            else:
+                buf.append(item)
+    if buf is not None and len(cache) < 16384 and scope[3][0] + size <= 24 * 1024**2:
+        cache[key] = tuple(buf)
+        scope[3][0] += size
 
 
 def tune_page_cache(conn):

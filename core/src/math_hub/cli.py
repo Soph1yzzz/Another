@@ -62,6 +62,14 @@ def main() -> None:
     p_sol.add_argument("--problem-id", required=True)
     p_sol.add_argument("--claim-id", required=True)
     p_sol.add_argument("--human", default="human")
+    p_sol.add_argument("--attempt-id",required=True)
+    p_sol.add_argument("--basis-hash",required=True)
+    preview=sub.add_parser("preview-decision",help="Inspect exact immutable decision basis")
+    preview.add_argument("--human",default="human")
+    preview.add_argument("--problem-id",required=True)
+    preview.add_argument("--attempt-id",required=True)
+    preview.add_argument("--purpose",required=True,choices=["solve","publish"])
+    preview.add_argument("--world-first",action="store_true")
 
     p_deferred = sub.add_parser("approve-deferred", help="Approve copy-only revalidation after external confirmation (Human only)")
     p_deferred.add_argument("--deferred-id",required=True)
@@ -73,6 +81,7 @@ def main() -> None:
     p_pub.add_argument("--world-first", action="store_true")
     p_pub.add_argument("--attempt-id", required=True)
     p_pub.add_argument("--binding-hash", required=True)
+    p_pub.add_argument("--basis-hash",required=True)
     p_pub.add_argument("--human", default="human")
 
     p_ver = sub.add_parser("run-verifier", help="Run the trusted Lean 4 verification worker")
@@ -148,9 +157,13 @@ def main() -> None:
                 human_actor_id=args.human,
             )
         )
+    elif args.cmd=="preview-decision":
+        _print(svc.preview_decision(problem_id=args.problem_id,human_actor_id=args.human,
+            purpose=args.purpose,attempt_id=args.attempt_id,claim_world_first=args.world_first))
     elif args.cmd == "mark-solved":
         _print(
             svc.mark_problem_solved(
+                attempt_id=args.attempt_id,expected_basis_hash=args.basis_hash,
                 problem_id=args.problem_id,
                 claim_id=args.claim_id,
                 human_actor_id=args.human,
@@ -162,6 +175,7 @@ def main() -> None:
     elif args.cmd == "approve-publication":
         _print(
             svc.approve_publication(
+                expected_basis_hash=args.basis_hash,
                 problem_id=args.problem_id,
                 human_actor_id=args.human,
                 claim_world_first=args.world_first,
@@ -203,28 +217,39 @@ def main() -> None:
             from .wal_maintenance import keep_wal
             from .io_pressure import monitor, disk_busy, serial_tier_ceiling
             from .exclusive_resources import lane_pending
-            with keep_wal(db) as verifier_active, monitor(db):
+            from concurrent.futures import ThreadPoolExecutor
+            from .formal_route import Slot
+            with keep_wal(db) as verifier_active, monitor(db), ThreadPoolExecutor(max_workers=2) as pool:
+                slot=Slot(pool,verifier,stopping)
                 while drain is None or not drain.exists():
                     if not stopping():
                         intake.poll(stopping)
                     if stopping(): break
-                    if not has_pending_stages(db):
+                    if slot.future is None and not has_pending_stages(db):
                         time.sleep(args.poll)
                         continue
                     if drain is not None and drain.exists(): break
-                    if disk_busy():
-                        deferred(db,"disk_busy")
-                        time.sleep(min(args.poll,2.0))
-                        continue
                     verifier_active.set()
                     try:
-                        result = scheduler.step(guarded(verifier.process_next_job, "verify"),
-                                                guarded(lambda **kw: process_next(db, **kw), "precheck"))
+                        remote = slot.advance()
+                        if remote is not None:_print(remote)
+                        if disk_busy():
+                            deferred(db,"disk_busy")
+                            time.sleep(min(args.poll,2.0))
+                            continue
+                        def step():
+                            return scheduler.step(guarded(verifier.process_next_job, "verify"),
+                                                  guarded(lambda **kw: process_next(db, **kw), "precheck"))
+                        result = slot.alongside(step, _print)
                     finally:
-                        verifier_active.clear()
+                        if slot.future is None:verifier_active.clear()
                     results = (result if args.parallel == 2 else ([] if result is None else [result]))
                     for item in results: _print(item)
                     if not results: time.sleep(args.poll)
+                if slot.future is not None:
+                    from concurrent.futures import wait
+                    wait([slot.future])
+                    _print(slot.advance())
     elif args.cmd == "status":
         if args.problem_id:
             _print(svc.read_state(args.problem_id, compact=False))

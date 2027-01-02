@@ -70,7 +70,7 @@ for (const mode of ['elapsed','abort','closed','socket','end']) {
 def test_closed_queued_request_never_sent_but_sent_write_finishes(family,server,launcher):
     with tempfile.TemporaryDirectory(dir=BASE) as folder:
         d=Path(folder)
-        for name in (server,"call_trace.mjs","backend_pool.mjs"):
+        for name in (server,"call_trace.mjs","backend_pool.mjs","copy_catalog.mjs"):
             shutil.copy2(BASE/name,d/name)
         stub=BACKEND.replace("sys.exit(7)", """import time
         for _ in range(600):

@@ -138,7 +138,7 @@ def process_next(db, runner=None, *, resource_filter=None, stop_requested=None, 
             conn.create_function("draft_held",2,snapshot)
             predicate = f"({predicate}) AND NOT draft_held(p.actor_id,p.artifact_id)"
         row=conn.execute(
-            "SELECT p.*,a.content,r.ready_at AS retry_at,COALESCE(r.memory_mb,e.memory_mb,?) AS memory_mb,e.memory_mb AS exclusive_mb,"
+            "SELECT p.*,r.ready_at AS retry_at,COALESCE(r.memory_mb,e.memory_mb,?) AS memory_mb,e.memory_mb AS exclusive_mb,"
             "COALESCE(r.admission_waits,0) AS admission_waits "
             "FROM lean_prechecks p JOIN artifacts a USING(artifact_id) "
              "LEFT JOIN lean_precheck_retry_state r USING(precheck_id) "
@@ -157,6 +157,9 @@ def process_next(db, runner=None, *, resource_filter=None, stop_requested=None, 
         if not row or not exclusive_resources.can_claim(conn,row["exclusive_mb"] is not None):
             return None
         if stop_requested is not None and stop_requested(): return None
+        # Keep large drafts out of the sort. Retrieve one selected body
+        # in the same transaction before taking the lease.
+        content=conn.execute("SELECT content FROM artifacts WHERE artifact_id=?",(row["artifact_id"],)).fetchone()[0]
         started=now
         conn.execute("UPDATE lean_prechecks SET state='RUNNING',started_at=?,"
                      "diagnostics_json=CASE WHEN diagnostics_json=? THEN NULL ELSE diagnostics_json END "
@@ -169,13 +172,13 @@ def process_next(db, runner=None, *, resource_filter=None, stop_requested=None, 
     try:
         tick=time.monotonic()
         memory=validate_memory_tier(row["memory_mb"])
-        if sha256_text(row["content"])!=row["artifact_hash"]:
+        if sha256_text(content)!=row["artifact_hash"]:
             raise ValueError("Artifact hash mismatch")
         if row["exclusive_mb"] is None and row["retry_at"] is None and runner is _lean_runner_once:
-            memory=_first_memory_tier(row["content"],resource_filter)
+            memory=_first_memory_tier(content,resource_filter)
         kw={"memory_mb":memory} if memory!=MEMORY_TIERS[0] else {}
         if row["exclusive_mb"] is not None:kw["exclusive"]=True
-        res=runner(row["content"],row["target_declaration"],60,row["formal_statement"],**kw)
+        res=runner(content,row["target_declaration"],60,row["formal_statement"],**kw)
         resource_timeout=not res.unavailable and res.timed_out and res.resource_kind in _RESOURCE_TIMEOUT_KINDS
         state="TIMEOUT" if resource_timeout else "UNAVAILABLE" if res.unavailable or res.resource_kind else "TIMEOUT" if res.timed_out else "CHECK_COMPLETED" if res.exit_code==0 else "CHECK_FAILED"
         diagnostics={"exit_code":res.exit_code,"output":_diagnostic_excerpt(res.stdout+"\n"+res.stderr,res.diagnostics),"toolchain_version":res.toolchain_version,"resource_kind":res.resource_kind,"memory_mb":memory}
@@ -197,7 +200,7 @@ def process_next(db, runner=None, *, resource_filter=None, stop_requested=None, 
             diagnostics["next_memory_mb"]=retry[0]
             diagnostics["retry_at"]=retry[2]
     except Exception as exc:
-        state="CHECK_FAILED"
+        state="UNAVAILABLE" if isinstance(exc,(OSError,MemoryError,sqlite3.OperationalError)) else "CHECK_FAILED"
         diagnostics={"output":str(exc)[:4000],"memory_mb":memory}
     with db.write_tx() as conn:
         # Fence stale completions, including a manual requeue after interruption.

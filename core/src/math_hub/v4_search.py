@@ -99,8 +99,10 @@ def match(conn,view,key,query,budget):
         if sizes is None:return None
         budget.add_bytes(sum(sizes))
         return conn.execute("""SELECT a.artifact_id,a.problem_id,a.claim_id,a.claim_version,a.title,a.content_hash,
-                c.version AS current_version,c.content_hash AS claim_hash,c.formal_status,
-                c.formal_statement,a.actor_id,a.created_at
+                c.version AS current_version,a.actor_id,a.created_at,
+                CASE WHEN a.claim_version=c.version THEN c.content_hash ELSE
+                  (SELECT r.content_hash FROM claim_revisions r
+                   WHERE r.claim_id=a.claim_id AND r.version=a.claim_version) END AS claim_hash
             FROM artifacts a CROSS JOIN claims c ON c.claim_id=a.claim_id
             WHERE a.artifact_id=? AND a.kind='lean_proof'
               AND (instr(lower(a.title),lower(?))>0 OR instr(lower(c.title),lower(?))>0

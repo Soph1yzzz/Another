@@ -21,7 +21,7 @@ def canonical_kind(kind):
 # Keep the expensive body out of the polling query. Only the latest candidate
 # for a claim is eligible unless an explicit immutable attempt selects another.
 SQL = """
-SELECT a.artifact_id,a.actor_id,a.problem_id,a.claim_id,a.content_hash,
+SELECT a.rowid AS intake_row,a.artifact_id,a.actor_id,a.problem_id,a.claim_id,a.content_hash,
        c.formal_statement,x.attempt_id,p.state,p.artifact_hash,p.precheck_id
 FROM claims c JOIN artifacts a ON a.claim_id=c.claim_id AND a.claim_version=c.version
 LEFT JOIN formalization_attempts x ON x.formal_artifact_id=a.artifact_id
@@ -44,16 +44,21 @@ AND NOT EXISTS (SELECT 1 FROM verification_jobs j WHERE j.claim_id=c.claim_id
 PARAMS = KINDS + KINDS
 
 
-def candidates(conn):
+def _target_name(row):
     from .verifier import DECL_NAME_RE
+    try:
+        name = _formal_target(row["formal_statement"])
+    except ValueError:
+        return None
+    return name if DECL_NAME_RE.fullmatch(name) else None
+
+
+def candidates(conn):
     if not v4_trials.active(conn):
         return
     for row in conn.execute(SQL + " ORDER BY a.rowid", (None, *PARAMS)):
-        try:
-            target = _formal_target(row["formal_statement"])
-        except ValueError:
-            continue
-        if DECL_NAME_RE.fullmatch(target):
+        target = _target_name(row)
+        if target is not None:
             yield row["artifact_id"], target
 
 
@@ -107,32 +112,49 @@ def advance(svc, aid, target):
             target_declaration=target, after_attempt_id=r["attempt_id"])
 
 
+_PAGE = 64
+
+
+def _page(conn, after, until, grace):
+    """A bounded walk through candidate rows, never authority to enqueue."""
+    if not v4_trials.active(conn):
+        return [], 0
+    if until is None:
+        until = conn.execute("SELECT coalesce(max(rowid),0) FROM artifacts").fetchone()[0]
+    sql = SQL + " AND a.rowid>? AND a.rowid<=?"
+    args = (None, *PARAMS, after, until)
+    if grace:
+        sql += " AND a.created_at<?"
+        args += (datetime.fromtimestamp(time.time()-grace, timezone.utc).isoformat(),)
+    rows = conn.execute(sql + " ORDER BY a.rowid LIMIT ?", (*args, _PAGE)).fetchall()
+    return rows, until
+
+
 class Intake:
     def __init__(self, svc, *, grace_seconds=0):
         self.grace_seconds=grace_seconds
         self.svc = svc
         self.next_poll = 0
         self.blocked = {}
+        self.after, self.until = 0, None
 
     def poll(self, stop_requested=None):
-        if time.monotonic() < self.next_poll:
+        if time.monotonic() < self.next_poll or (stop_requested and stop_requested()):
             return
         self.next_poll = time.monotonic() + 15
         try:
             with self.svc.db.read_tx() as conn:
-                items = list(candidates(conn))
-                # Allow an explicit formal request to win before automatic
-                # diagnostics consume a full verifier pass. advance rechecks.
-                if self.grace_seconds and items:
-                    recent = {r[0] for r in conn.execute(
-                        "SELECT artifact_id FROM artifacts WHERE created_at>=?",
-                        (datetime.fromtimestamp(time.time()-self.grace_seconds,timezone.utc).isoformat(),))}
-                    items = [(a,t) for a,t in items if a not in recent]
+                items, self.until = _page(conn, self.after, self.until, self.grace_seconds)
             count = 0
             blocked = {}
-            for aid, target in items:
+            for row in items:
                 if stop_requested and stop_requested():
                     break
+                self.after = row["intake_row"]
+                aid = row["artifact_id"]
+                target = _target_name(row)
+                if target is None:
+                    continue
                 try:
                     if advance(self.svc, aid, target):
                         count += 1
@@ -144,6 +166,11 @@ class Intake:
                         log.info("Auto Lean deferred %s: %s", aid, blocked[aid])
                 except Exception:
                     log.exception("Auto Lean skipped candidate %s", aid)
+            else:
+                if len(items) < _PAGE:
+                    self.after, self.until = 0, None
+            if self.until is not None and self.after >= self.until:
+                self.after, self.until = 0, None
             self.blocked = blocked
         except Exception:
             log.exception("Auto Lean intake failed; retaining manual queues")

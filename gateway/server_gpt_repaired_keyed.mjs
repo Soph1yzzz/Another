@@ -1,5 +1,6 @@
 import http from 'node:http';
-import { catalogDigest, createCallTrace, createTransportTrace, searchBudgetExceeded } from './call_trace.mjs';
+import { createCopyCatalog } from './copy_catalog.mjs';
+import { createCallTrace, createTransportTrace, searchBudgetExceeded } from './call_trace.mjs';
 import { timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +17,7 @@ const readOnly = new Set(['list_problems','list_artifacts','read_artifact','list
 const maxBody = 2 * 1024 * 1024;
 readOnly.add('read_artifact_upload');
 readOnly.add('read_lean_precheck');
+const copyCatalog=createCopyCatalog(readOnly);
 const port = Number(process.env.MATH_GATEWAY_PORT || 19870);
 const maxRequests = Number(process.env.MATH_GATEWAY_MAX_REQUESTS || 48);
 const root = process.env.MATH_HUB_ROOT;
@@ -26,6 +28,7 @@ const poolLimit=Number(process.env.MATH_GATEWAY_BACKENDS_PER_FAMILY || 6);
 const queueLimit=32;
 let activeCalls=0, peakCalls=0, calls=0, errors=0;
 const queueWaitMs=15000;
+const nextLimit=transportLimit(process.env.MATH_HUB_NEXT_TRANSPORT_MS,queueWaitMs);
 if (!Number.isInteger(poolLimit) || poolLimit<1 || poolLimit>6) throw new Error("Invalid backend pool limit");
 const pools=new Map();
 const callTrace=createCallTrace();
@@ -97,7 +100,7 @@ async function openBackend(actor, reserveRetry, timing) {
   const client = new Client({name:'math-gateway-backend',version:'1.0.0'});
   let closed=false,receivedHandshakeMessage=false,handshakeTransportError=false;
   client.onclose=()=>{closed=true;};
-  const child = new StdioClientTransport({command:process.env.ANOTHER_PYTHON || 'python',args:['-u',fileURLToPath(new URL('./stdio_gpt.py',import.meta.url)),actor],env:{MATH_HUB_ROOT:root,...Object.fromEntries(['MATH_HUB_VOTING_MINUTES','MATH_HUB_PROPOSING_MINUTES','MATH_HUB_LEAN_BACKEND','MATH_HUB_WORKER_VAULT_REQUIRED','MATH_HUB_WORKER_VAULT_DIR','MATH_HUB_NEXT_KEY_REQUIRED_ACTORS'].filter(k=>process.env[k]!==undefined).map(k=>[k,process.env[k]]))},stderr:'inherit'});
+  const child = new StdioClientTransport({command:process.env.ANOTHER_PYTHON || 'python',args:['-u',fileURLToPath(new URL('./stdio_gpt.py',import.meta.url)),actor],env:{MATH_HUB_ROOT:root,MATH_HUB_GATEWAY_CATALOG:'1',...Object.fromEntries(['MATH_HUB_COPY_SEAL','MATH_HUB_VOTING_MINUTES','MATH_HUB_PROPOSING_MINUTES','MATH_HUB_LEAN_BACKEND','MATH_HUB_WORKER_VAULT_REQUIRED','MATH_HUB_WORKER_VAULT_DIR','MATH_HUB_NEXT_KEY_REQUIRED_ACTORS'].filter(k=>process.env[k]!==undefined).map(k=>[k,process.env[k]]))},stderr:'inherit'});
   // Protocol.connect preserves the transport's existing message callback.
   // A JSON-RPC rejection with the same numeric code is not an EOF.
   let firstMessage=timing;
@@ -122,11 +125,11 @@ async function openBackend(actor, reserveRetry, timing) {
   try {
     const listed=await pipe.run(()=>client.listTools());
     timing?.("catalog_received");
-    const tools=listed.tools.map(t=>({...t,annotations:{...t.annotations,readOnlyHint:readOnly.has(t.name)}}));
-    return {client,pipe,tools,digest:catalogDigest(tools),instructions:client.getInstructions()};
+    const schema=copyCatalog.inspect(listed,pools.get(actor)?.catalog?.digest);
+    return {client,pipe,...schema,instructions:client.getInstructions()};
   } catch(e) { reserveRetry(false); await client.close(); throw e; }
 }
-import {createPoolClass,dispatchWindow} from './backend_pool.mjs';
+import {createPoolClass,dispatchWindow,transportLimit,nextTimeout} from './backend_pool.mjs';
 const BackendPool=createPoolClass({
   openBackend, terminalStdioFaults, lifecycle, failedBackends, PoolBusy, poolLimit, queueLimit, queueWaitMs
 });
@@ -136,13 +139,15 @@ function poolFor(actor) {
 }
 // One SDK Server + transport per HTTP POST. The Python worker handle is
 // independently authenticated on every tool call; no identity is stored here.
-async function createRequestServer(actor,observation,canStart) {
+async function createRequestServer(actor,observation,canStart,ingress) {
   const pool=poolFor(actor);
-  const {tools,digest,instructions}=await pool.metadata();
+  const meta=await pool.metadata();
+  const {digest,instructions}=meta;
+  const tools=copyCatalog.visible(meta);
   const server = new Server({name:`Another-${actor}`,version:HUB_VERSION},{capabilities:{tools:{}},instructions});
   const names = new Set(tools.map(t => t.name));
   const tasks=new Set();
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({tools}));
+  server.setRequestHandler(ListToolsRequestSchema, (_,extra) => copyCatalog.list(pool,meta,canStart(extra?.signal)));
   server.setRequestHandler(CallToolRequestSchema, async ({params},extra) => {
     const task=(async()=>{
     if (!names.has(params.name)) {observation?.phase('uncatalogued_tool');return {content:[{type:'text',text:'Unknown research tool'}],isError:true};}
@@ -154,7 +159,13 @@ async function createRequestServer(actor,observation,canStart) {
     if (signal?.aborted)onAbort();
     else signal?.addEventListener('abort',onAbort,{once:true});
     let result, dispatched=false;
-    try {result=await pool.run(async s=>{dispatched=true;callTrace.mark(trace,"sdk_invoked");trace.stage="dispatched";note?.('backend_send_started');activeCalls++;peakCalls=Math.max(peakCalls,activeCalls);calls++;try{const response=await s.client.callTool({name:params.name,arguments:params.arguments || {},_meta:{"another/call_ref":trace.ref}});callTrace.mark(trace,"sdk_reply");note?.("sdk_reply");return response;}catch(e){callTrace.mark(trace,"sdk_rejected");note?.('backend_sdk_rejected',e?.code);throw e;}finally{activeCalls--; }},digest,!readOnly.has(params.name),phase=>{callTrace.mark(trace,phase);note?.(phase);},canStart(signal));}
+    try {result=await pool.run(async s=>{
+      const window=["next_research_problem","list_lane_queue","list_finalization_queue"].includes(params.name) ?
+        nextTimeout(nextLimit,ingress) : null;
+      dispatched=true;callTrace.mark(trace,"sdk_invoked");trace.stage="dispatched";note?.('backend_send_started');activeCalls++;peakCalls=Math.max(peakCalls,activeCalls);calls++;try{const meta={"another/call_ref":trace.ref};
+      if(window) meta["another/next_until_ms"]=window.until;
+      const response=await s.client.callTool({name:params.name,arguments:params.arguments || {},_meta:meta},
+        undefined,window ? {timeout:window.timeout}:undefined);callTrace.mark(trace,"sdk_reply");note?.("sdk_reply");return response;}catch(e){callTrace.mark(trace,"sdk_rejected");note?.('backend_sdk_rejected',e?.code);throw e;}finally{activeCalls--; }},digest,!readOnly.has(params.name),phase=>{callTrace.mark(trace,phase);note?.(phase);},canStart(signal));}
     catch(e) {
       if(e instanceof PoolBusy) {note?.('backend_queue_rejected');callTrace.finish(trace,'queue_rejected');return {content:[{type:'text',text:e.message}],isError:true};}
       note?.(dispatched?'backend_outcome_unknown':'backend_not_dispatched',e?.code);
@@ -165,8 +176,7 @@ async function createRequestServer(actor,observation,canStart) {
     note?.(result.isError?'backend_tool_error':'backend_reply');
     callTrace.finish(trace,result.isError?'tool_error':'tool_result');
     if (params.name === 'get_hub_capabilities' && !result.isError) {
-      const content=result.content[0];
-      content.text=content.text.replace(/("catalog_digest"\s*:\s*")[a-f0-9]{64}"/,(_,prefix)=>prefix+digest+'"');
+      copyCatalog.describe(result.content[0],tools);
     }
     return result;
     })();
@@ -207,6 +217,7 @@ async function primeBackends() {
 }
 const inflight=new Set();
 const listener=http.createServer(async(req,res)=>{
+  const ingress=performance.now();
   const canStart=dispatchWindow(req,res,queueWaitMs);
   let reserved=false, pair, done, observation;
   try {
@@ -244,7 +255,7 @@ const listener=http.createServer(async(req,res)=>{
     }
     if(res.destroyed){observation?.phase('response_unusable');return;}
     observation?.phase('catalog_wait');
-    pair=await createRequestServer('gpt',observation,canStart);
+    pair=await createRequestServer('gpt',observation,canStart,ingress);
     if(res.destroyed){observation?.phase('response_unusable');return;}
     observation?.phase('sdk_ready');
     await pair.transport.handleRequest(req,res,parsed);

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .models import NotFoundError
+from .models import ConflictError, NotFoundError
 
 
 class ServiceReads:
@@ -18,20 +18,31 @@ class ServiceReads:
                 FROM problems ORDER BY updated_at DESC
                 """
             ).fetchall()
-            return [{**dict(r), "budget_enforced": False} for r in rows]
+            return [{**dict(r), "budget_enforced": False, "decision_validity":"UNCHECKED",
+                     "recorded_publication_status":r["publication_status"],"recorded_solved_claim_id":r["solved_claim_id"],
+                     "publication_status":"INTERNAL","solved_claim_id":None} for r in rows]
 
-    def read_state(self, problem_id: str, *, compact: bool = True) -> dict[str, Any]:
-        with self._state_tx(problem_id,certification=True) as (conn,write):
-            if write: self._reap_expired_leases(conn, problem_id)
-            from . import finalization
-            if conn.execute("SELECT 1 FROM problems WHERE problem_id=? AND (solved_claim_id IS NOT NULL OR publication_status='APPROVED')",(problem_id,)).fetchone():
-                finalization._revoke_if_invalid(self,conn,problem_id)
+    def read_state(self, problem_id: str, *, compact: bool = True,
+                   claim_limit: int | None = None, claim_offset: int = 0,
+                   expected_event_id: int | None = None) -> dict[str, Any]:
+        from .trust_decisions import inspect
+        paged = claim_limit is not None
+        if (type(claim_offset) is not int or not 0 <= claim_offset < 2**63
+                or (paged and (type(claim_limit) is not int or not 1 <= claim_limit <= 200))
+                or (expected_event_id is not None and (type(expected_event_id) is not int or expected_event_id < 0))
+                or (claim_offset and (not paged or expected_event_id is None))):
+            raise ValueError("Invalid claim page or missing expected_event_id")
+        suffix = " LIMIT ? OFFSET ?" if paged else ""
+        params = (problem_id, claim_limit+1, claim_offset) if paged else (problem_id,)
+        with self.db.read_tx() as conn:
             prob = conn.execute(
                 "SELECT * FROM problems WHERE problem_id = ?", (problem_id,)
             ).fetchone()
             if prob is None:
                 raise NotFoundError(f"Problem not found: {problem_id}")
 
+            solve=inspect(self,conn,problem_id,"solve")[0] if prob["solved_claim_id"] else None
+            publish=inspect(self,conn,problem_id,"publish")[0] if prob["publication_status"]=="APPROVED" else None
             branches = [
                 dict(r)
                 for r in conn.execute(
@@ -55,13 +66,12 @@ class ServiceReads:
                     for r in conn.execute(
                         "SELECT claim_id,version,branch_id,title,math_result_kind,formal_status,"
                         "alignment_status,dependencies_json,actor_id FROM claims "
-                        "WHERE problem_id = ? ORDER BY updated_at DESC, rowid ASC", (problem_id,)
+                        "WHERE problem_id = ? ORDER BY updated_at DESC, rowid ASC" + suffix, params
                     )
                 ]
             else:
                 claim_views = [dict(r) for r in conn.execute(
-                    "SELECT * FROM claims WHERE problem_id = ? ORDER BY updated_at DESC, rowid ASC",
-                    (problem_id,),
+                    "SELECT * FROM claims WHERE problem_id = ? ORDER BY updated_at DESC, rowid ASC" + suffix, params,
                 )]
             leases = [
                 dict(r)
@@ -74,8 +84,18 @@ class ServiceReads:
                 "SELECT COALESCE(MAX(event_id), 0) AS max_id FROM events WHERE problem_id = ?",
                 (problem_id,),
             ).fetchone()["max_id"]
+            if expected_event_id is not None and expected_event_id != latest_event:
+                raise ConflictError("Problem event head changed. Restart browsing.")
+            page = {}
+            if paged:
+                more = len(claim_views) > claim_limit
+                page["claim_page"] = {"offset": claim_offset, "limit": claim_limit,
+                                      "next_offset": claim_offset+claim_limit if more else None,
+                                      "event_id": int(latest_event), "live_view": True}
+                claim_views = claim_views[:claim_limit]
 
             return {
+                **page,
                 "problem": {
                     "problem_id": prob["problem_id"],
                     "research_mode": "ADVERSARIAL_AUDIT" if conn.execute("SELECT 1 FROM audit_targets WHERE problem_id=?",(problem_id,)).fetchone() else "DISCOVERY",
@@ -87,9 +107,15 @@ class ServiceReads:
                     "assumptions": json.loads(prob["assumptions_json"]),
                     "allowed_axioms": json.loads(prob["allowed_axioms_json"]),
                     "progress_status": prob["progress_status"],
-                    "solved_claim_id": prob["solved_claim_id"],
+                    "solved_claim_id": prob["solved_claim_id"] if solve and solve.allowed else None,
+                    "recorded_solved_claim_id":prob["solved_claim_id"],
+                    "solution_validity":solve.verdict if solve else "NONE",
+                    "solution_check":solve.reason if solve else "NONE",
                     "novelty_status": prob["novelty_status"],
-                    "publication_status": prob["publication_status"],
+                    "publication_status": prob["publication_status"] if publish and publish.allowed else "INTERNAL",
+                    "recorded_publication_status":prob["publication_status"],
+                    "publication_validity":publish.verdict if publish else "NONE",
+                    "publication_check":publish.reason if publish else "NONE",
                     "budget": {
                         "enforced": False,
                         "mode": "ACCOUNTING_ONLY",
@@ -126,6 +152,10 @@ class ServiceReads:
             last_id = int(since_event_id)
             for r in rows:
                 last_id = int(r["event_id"])
+                if r["event_type"]=="FORMAL_ALIGNMENT_REVIEWED" and json.loads(r["payload_json"]).get("verdict")!="REJECT":
+                    events.append(dict(event_id=last_id,entity_type="finalization",entity_id=None,
+                        event_type="REVIEW_RECORDED",payload={},actor_id=None,session_id=None,created_at=r["created_at"]))
+                    continue
                 events.append(
                     {
                         "event_id": last_id,

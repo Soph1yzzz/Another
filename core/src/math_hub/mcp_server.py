@@ -16,8 +16,9 @@ import traceback
 import sqlite3
 from typing import Any
 
+from .copy_fence import OPERATIONS as _COPY_FENCES, wrapped
 from .db import HubDatabase, default_db_path
-from .models import HubError, PermissionBoundaryError, MathResultKind
+from .models import ConflictError, HubError, PermissionBoundaryError, MathResultKind
 from .service import ResearchHubService
 from . import worker_identity, research_cycle, research_governance, novelty, collaboration, attachments, discovery, another
 from .literature_text import read_literature_text
@@ -50,7 +51,7 @@ def _capabilities(svc_or_migrated):
         st=_mode_info(svc_or_migrated)
     migrated=st["migrated"]
     op_mode=st["mode"]
-    tools=tool_catalog(migrated)
+    tools=tool_catalog(migrated, db=getattr(svc_or_migrated,"db",None))
     return {"hub_name":"Another","hub_version":V4_VERSION if migrated else HUB_VERSION,
             "tools":[x["name"] for x in tools],"novelty_required":novelty.enabled(),
             "team_mode":team.enabled(),"discovery_survey_required":discovery.enabled(),
@@ -115,8 +116,22 @@ def _final_target(svc,args,actor):
             result["context_notice"]="Independent audit target: prior recommendations and opinions are intentionally omitted."
     return result
 
-def tool_catalog(migrated=False):
+def tool_catalog(migrated=False, *, db=None, copy_probe=None):
     result=copy.deepcopy(V4_TOOLS if migrated else TOOLS)
+    if migrated:
+        enabled=False
+        if db is not None and worker_identity.requires_invite() and os.environ.get("MATH_HUB_COPY_SEAL"):
+            try:
+                from . import request_copy
+                enabled=request_copy.ready(db)
+                if copy_probe is not None:
+                    # Private Gateway handshake only. Never grant access here.
+                    copy_probe["another/copyReady"]=enabled
+                    enabled=True
+            except ImportError:
+                pass
+        if not enabled:
+            result=[t for t in result if t["name"] not in ("read_request_copy","save_request_copy")]
     if worker_identity.requires_invite():
         next(t for t in result if t["name"]=="join_research")["inputSchema"]["required"]=["invite_code"]
     if team.enabled() or os.environ.get("MATH_HUB_REQUIRE_WORKER")=="1":
@@ -124,10 +139,20 @@ def tool_catalog(migrated=False):
             if tool["name"] in (WRITES | IDENTITY_READS):
                 required=tool["inputSchema"].setdefault("required",[])
                 if "worker_handle" not in required: required.append("worker_handle")
+    if migrated and enabled:
+        from .connection_recovery import catalog
+        result.extend(catalog(db))
     return result
 
 
 def dispatch_tool(svc: ResearchHubService, name: str, args: dict[str, Any], *, actor_id: str, auth_token: str, session_id: str) -> Any:
+    if name in ("offer_recovery_connection", "confirm_recovery_connection"):
+        from . import connection_recovery as recovery
+        try:
+            recovery.need(_mode(svc) and worker_identity.requires_invite())
+            return recovery.receiver(svc, actor_id, auth_token, name, args)
+        except Exception:
+            raise recovery.Unavailable("Recovery unavailable. Check receiver and candidate.") from None
     handle = args.get("existing_worker_handle") if name == "join_research" else args.get("worker_handle")
     if handle is not None:
         # Verify before creating a lock file; verify again under the fence.
@@ -179,6 +204,70 @@ def dispatch_tool(svc: ResearchHubService, name: str, args: dict[str, Any], *, a
     return _dispatch_tool(svc, name, args, actor_id=actor_id, auth_token=auth_token, session_id=session_id)
 
 
+def _delivery_floor(svc, worker, name):
+    with svc.db.read_tx() as conn:
+        rows = conn.execute("""SELECT payload_json FROM events WHERE entity_type='worker_identity'
+            AND entity_id=? AND event_type=? AND actor_id='local-operator'
+            AND session_id='local-operator' LIMIT 2""", (worker, _COPY_FENCES[name])).fetchall()
+    if not rows:
+        return None
+    try:
+        n = json.loads(rows[0][0])["through"]
+    except (ValueError, TypeError, KeyError):
+        return -1
+    return n if len(rows) == 1 and type(n) is int and 0 <= n < 2**53 else -1
+
+
+def _check_delivery(svc, worker, handle, name, args, catalog, token, migrated):
+    """Inside the worker lock. Operator records survive restarts and are not client flags."""
+    numbered = "copy_sequence" in args
+    seq = args.pop("copy_sequence", None)
+    legacy = wrapped(name, args)
+    through = _delivery_floor(svc, worker, name)
+    if through is None:
+        if seq is not None or legacy:
+            raise worker_identity.auth_error("COPY_SEQUENCE_NOT_APPLICABLE",
+                "This call was not executed. Check registration before continuing. "
+                "Check any earlier call separately; never replay an uncertain request.", ValueError)
+        return None
+    if name == "submit_novelty_report" and through != 0:
+        raise ConflictError("Invalid report copy registration. Hold this operation.")
+    valid_number = type(seq) is int and through < seq < 2**53
+    valid_delivery = (not numbered) if legacy else valid_number
+    if not migrated or not handle or through < 0 or not valid_delivery:
+        raise worker_identity.auth_error("COPY_FENCE_HOLD",
+            "This call was not executed. Preserve earlier requests. Check the current private copy; do not replay.")
+    with svc.db.read_tx() as conn:
+        worker_identity.validate_worker(svc, worker, handle, conn=conn)
+        if not worker_identity.enrolled(conn, worker):
+            raise PermissionBoundaryError("Enrolled worker required")
+    from . import request_copy
+    from .db import canonical_json
+    saved = request_copy.use(svc.db, worker, handle, False, {"operation":name}, catalog, token)
+    def comparable(params):
+        # Mirror only the existing transport's "omitted" Next optionals.
+        if name == "next_research_problem":
+            params = {k:v for k,v in params.items()
+                      if v is not None or k not in ("context","known_snapshot","received_offer_id")}
+        return canonical_json(params)
+    def mismatch():
+        raise worker_identity.auth_error("COPY_FENCE_MISMATCH",
+            "This call was not executed. Check the current private copy. Do not replay earlier requests.", ConflictError)
+    if saved["status"] != "COPY_ONLY" or not through < saved["sequence"] < 2**53:
+        mismatch()
+    if legacy:
+        # Compare the entire wire image BEFORE restoring the original business fields.
+        overlay = saved.get("legacy_input")
+        if not overlay or comparable(saved["parameters"] | overlay) != comparable(args):
+            mismatch()
+        args.clear()
+        args.update(saved["parameters"])
+        seq = saved["sequence"]
+    elif saved["sequence"] != seq or comparable(saved["parameters"]) != comparable(args):
+        mismatch()
+    return seq
+
+
 def _required_next_workers():
     # Operator process config, default off. No schema flag or worker-supplied
     # role can impersonate this selection. Deliberately max six GPT workers.
@@ -194,24 +283,52 @@ def _required_next_workers():
 
 def _write_receipt(svc, worker, raw_key):
     """Called under the authenticated worker fence. Never return the request or key."""
-    scoped = "wk_" + hashlib.sha256((worker + "\0" + raw_key).encode()).hexdigest()
+    scoped = research_cycle.worker_key(worker, raw_key)
     with svc.db.read_tx() as conn:
+        conn.execute("PRAGMA query_only=ON")
         row = conn.execute(
             "SELECT operation,response_json,created_at FROM idempotency_keys "
             "WHERE actor_id=? AND idempotency_key=? AND operation IN ('commit_result','propose_claim')",
             (worker, scoped)).fetchone()
-    if row is None:
-        return {"status":"UNKNOWN", "instruction":"No matching receipt visible. Keep the draft and key. Do not infer termination or retry blindly. Only the original worker with the exact saved request may use recover_write."}
-    result = json.loads(row["response_json"])["result"]
-    fields = ("artifact_id", "problem_id", "claim_id", "version", "claim_version", "content_hash")
-    return {"status":"COMMITTED", "operation":row["operation"], "created_at":row["created_at"],
-            "result":{k:result[k] for k in fields if k in result}}
+        if row is None:
+            return {"status":"UNKNOWN", "instruction":"No matching receipt visible. Keep the draft and key. Do not infer termination or retry blindly. Only the original worker with the exact saved request may use recover_write."}
+        from .recovery_binding import unpack
+        receipt, bound = unpack(row["response_json"], scoped, row["operation"], worker)
+        result = receipt["result"]
+        fields = ("artifact_id", "problem_id", "claim_id", "version", "claim_version", "content_hash")
+        reply = {"status":"COMMITTED", "operation":row["operation"], "created_at":row["created_at"],
+                 "result":{k:result[k] for k in fields if k in result}}
+        if row["operation"] == "commit_result":
+            reply["artifact_trial"] = _artifact_trial_at_commit(conn, worker, result, bound)
+        return reply
 
+
+def _artifact_trial_at_commit(conn, worker, result, bound):
+    """Check the saved RESULT link, including after closure. Never return a replacement ref."""
+    unknown = {"status": "UNCONFIRMED"}
+    ref = result.get("trial_ref")
+    if (not bound or result.get("actor_id") != worker or not isinstance(ref, dict)
+            or set(ref) != {"trial_id", "generation", "state_rev"}
+            or not isinstance(ref["trial_id"], str)
+            or any(type(ref[k]) is not int or ref[k] < 1 for k in ("generation", "state_rev"))):
+        return unknown
+    row = conn.execute(
+        """SELECT t.generation, t.state_rev, a.claim_id, a.claim_version, a.content_hash
+           FROM v4_trial_ref r JOIN v4_trial t ON t.trial_id=r.trial_id
+           JOIN artifacts a ON a.artifact_id=r.ref_id
+           WHERE r.ref_kind='artifact' AND r.role='RESULT' AND r.ref_id=? AND r.trial_id=?
+             AND t.actor_id=? AND a.actor_id=t.actor_id AND t.problem_id=? AND a.problem_id=t.problem_id""",
+        (result["artifact_id"], ref["trial_id"], worker, result["problem_id"])).fetchone()
+    if (not row or row["generation"] != ref["generation"] or row["state_rev"] < ref["state_rev"]
+            or any(row[k] != result[k] for k in ("claim_id", "claim_version", "content_hash"))):
+        return unknown
+    return {"status": "LINKED_AT_COMMIT", "trial_ref": ref}
 
 def _dispatch_tool(svc: ResearchHubService, name: str, args: dict[str, Any], *, actor_id: str, auth_token: str, session_id: str, resolved_worker=None) -> Any:
     actor = worker_identity.validate_family(svc, actor_id, auth_token)
     if actor["role"] != "AI":
         raise PermissionBoundaryError("Only authenticated AI clients may use this interface.")
+    family, transport = actor_id, session_id
     args = dict(args)
     migrated=_mode(svc)
     catalog=V4_TOOLS if migrated else TOOLS
@@ -221,6 +338,43 @@ def _dispatch_tool(svc: ResearchHubService, name: str, args: dict[str, Any], *, 
             raise PermissionBoundaryError("Invalid enrollment arguments")
         return worker_identity.join(svc, actor_id, args.get("label", ""), transport=session_id,invite_code=args.get("invite_code"),existing_worker_handle=args.get("existing_worker_handle"))
     handle = args.pop("worker_handle", None)
+    delivery = None
+    if name in _COPY_FENCES:
+        # dispatch_tool checked the credential before locking. Never trust a claimed actor.
+        subject = worker_identity._identity(handle, family)[0] if handle is not None else family
+        delivery = _check_delivery(svc, subject, handle, name, args, catalog, auth_token, migrated)
+    if name in ("save_request_copy", "read_request_copy"):
+        if not migrated or handle is None or not worker_identity.requires_invite():
+            raise PermissionBoundaryError("Enrolled worker required")
+        try:
+            from . import request_copy
+        except ImportError:
+            raise worker_identity.auth_error("COPY_STORE_UNAVAILABLE", "Private copy unavailable.") from None
+        worker, _ = worker_identity.authenticate(svc, family, handle, transport=transport, read_only=True)
+        # A copy made while an unnumbered writer is still eligible cannot
+        # establish the delivery boundary. Keep this slot empty until activation.
+        if (name == request_copy.SAVE and args.get("operation") == "submit_novelty_report"
+                and _delivery_floor(svc, worker, "submit_novelty_report") != 0):
+            request_copy.fail("REPORT_COPY_NOT_REGISTERED")
+        output = request_copy.use(svc.db, worker, handle, name == request_copy.SAVE, args, catalog, auth_token)
+        with svc.db.read_tx() as conn:
+            worker_identity.validate_family(svc, family, auth_token, conn=conn)
+            worker_identity.validate_worker(svc, worker, handle, conn=conn)
+        if (name == request_copy.READ and output.get("status") == "COPY_ONLY"
+                and output.get("operation") == "record_research_preflight"
+                and args.get("sequence") == output["sequence"]):
+            floor = _delivery_floor(svc, worker, output["operation"])
+            if floor == 0:
+                with svc.db.read_tx() as conn:
+                    output["preflight_observation"] = novelty.preflight_observation(
+                        conn, worker, output["sequence"], output["parameters"])
+                    worker_identity.validate_family(svc, family, auth_token, conn=conn)
+                    worker_identity.validate_worker(svc, worker, handle, conn=conn)
+        if "legacy_input" in output:
+            floor = _delivery_floor(svc, worker, output["operation"])
+            if floor is None or not 0 <= floor < output["sequence"] < 2**53:
+                del output["legacy_input"]
+        return output
     if handle is None and (name=="record_research_plan" or (name in (WRITES | IDENTITY_READS) and (team.enabled() or os.environ.get("MATH_HUB_REQUIRE_WORKER") == "1"))):
         raise worker_identity.auth_error("WORKER_HANDLE_MISSING", "The current private worker_handle is required. Existing researchers must restore it through the local operator, not enroll again.")
     if migrated and name=="next_research_problem":
@@ -283,7 +437,7 @@ def _dispatch_tool(svc: ResearchHubService, name: str, args: dict[str, Any], *, 
         bind_worker(actor_id)
         # Independent chats may choose the same local retry key.
         if key is not None:
-            args["idempotency_key"] = "wk_" + hashlib.sha256((actor_id + "\0" + key).encode()).hexdigest()
+            args["idempotency_key"] = research_cycle.worker_key(actor_id, key)
     if name == "get_research_identity":
         if args:
             raise PermissionBoundaryError("Unexpected identity arguments")
@@ -345,6 +499,23 @@ def _dispatch_tool(svc: ResearchHubService, name: str, args: dict[str, Any], *, 
         args["actor_id"]=actor_id
     if name == "record_review" and args.get("expected_claim_version") is None:
         raise ValueError("expected_claim_version is required")
+    if name=="next_research_problem" and team.enabled():
+        # Server-only closure, installed after input schema validation. Keep the
+        # original worker fence and recheck authority on the actual connection.
+        def check_next(conn):
+            if worker_identity.validate_family(svc,family,auth_token,conn=conn)["role"]!="AI":
+                raise PermissionBoundaryError("Next family role changed")
+            if handle is not None:
+                if worker_identity.validate_worker(svc,actor_id,handle,conn=conn)["role"]!="AI":
+                    raise PermissionBoundaryError("Next worker role changed")
+                if not worker_identity.enrolled(conn,actor_id):
+                    if worker_identity.requires_invite() or (transport is not None and not conn.execute(
+                            "SELECT 1 FROM worker_transports WHERE family=? AND transport_id=? AND actor_id=?",
+                            (family,transport,actor_id)).fetchone()):
+                        raise PermissionBoundaryError("Next worker binding changed")
+        args["_check_next"]=check_next
+    if delivery is not None and name == "record_research_preflight":
+        args["_delivery"] = delivery  # internal only, after rejection of unknown inputs
     result = _invoke_tool(svc, name, args, actor_id, handle)
     # Optional diagnostics cannot turn a committed write into a client retry.
     advice = vars(svc).get("draft_advice") if isinstance(svc, ResearchHubService) else None
@@ -419,6 +590,22 @@ def _invoke_tool(svc, name, args, actor_id, handle):
     return mapping[name](args)
 
 
+def _next_diagnostic(name, exc):
+    """No key, assignment, retry authorization or conclusion about delivery."""
+    if name != "next_research_problem":
+        return {}
+    message = str(exc)
+    category = {"NEXT_ADMISSION_BUDGET": "slot_wait",
+                "NEXT_PREPARE_BUDGET": "preparation_time",
+                "NEXT_SNAPSHOT_CHANGED": "snapshot_change"}.get(message.partition(":")[0])
+    if category is None:
+        return {}
+    if message.startswith("NEXT_PREPARE_BUDGET: summary byte limit"):
+        category = "summary_size"
+    return {"next_diagnostic": {"cause": category, "receipt": "NOT_CHECKED",
+            "guidance": "Preserve key and arguments. Original worker checks original receipt. Do not reissue."}}
+
+
 def _send(msg: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n")
     sys.stdout.flush()
@@ -475,14 +662,23 @@ def run_stdio_server() -> None:
             elif method == "ping":
                 _send({"jsonrpc": "2.0", "id": req_id, "result": {}})
             elif method == "tools/list":
-                _send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": tool_catalog(migrated)}})
+                probe={} if os.environ.get("MATH_HUB_GATEWAY_CATALOG")=="1" else None
+                listing={"tools":tool_catalog(migrated, db=db, copy_probe=probe)}
+                if probe:
+                    listing["_meta"]=probe
+                _send({"jsonrpc": "2.0", "id": req_id, "result": listing})
             elif method == "tools/call":
                 tool_name = params.get("name", "")
                 tool_args = params.get("arguments") or {}
                 try:
                     from .tx_observe import trace_dispatch
                     with trace_dispatch(params.get("_meta"), tool_name, svc.db.db_path):
-                        result = dispatch_tool(svc, tool_name, tool_args, actor_id=actor_id, auth_token=auth_token, session_id=session_id)
+                        from contextlib import nullcontext
+                        from .next_window import ingress
+                        window = (ingress(params.get("_meta"), int(os.environ.get("MATH_HUB_NEXT_TRANSPORT_MS","60000")))
+                                  if tool_name in ("next_research_problem","list_lane_queue","list_finalization_queue") else nullcontext())
+                        with window:
+                            result = dispatch_tool(svc, tool_name, tool_args, actor_id=actor_id, auth_token=auth_token, session_id=session_id)
                     import time
                     started = time.perf_counter()
                     body = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
@@ -514,7 +710,7 @@ def run_stdio_server() -> None:
                                     {
                                         "type": "text",
                                         "text": json.dumps(
-                                            {"error": type(exc).__name__, "message": str(exc), **({"code": exc.reason_code} if getattr(exc, "reason_code", None) else {})},
+                                            {"error": type(exc).__name__, "message": str(exc), **_next_diagnostic(tool_name, exc), **({"code": exc.reason_code} if getattr(exc, "reason_code", None) else {})},
                                             ensure_ascii=False, separators=(",", ":"),
                                         ),
                                     }

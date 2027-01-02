@@ -51,12 +51,19 @@ def test_full_getter_rejects_unretrievable_lease(hub,monkeypatch):
     _,b,_=archive(hub,2,audit=False)
     monkeypatch.setenv("MATH_HUB_TEAM_MODE","1")
     assert assign(hub,2)["archive_id"]==a
+    verdict={}
     real=f._archive_status
     def status(svc,conn,archive_id,*args,**kwargs):
         if archive_id==a and not kwargs.get("advisory"):
-            return {"archive_id":a,"status":"BLOCKED_OR_STALE","reason":"Missing attachment"}
+            return {"archive_id":a,"status":"BLOCKED_OR_STALE","reason":"Missing attachment",**verdict}
         return real(svc,conn,archive_id,*args,**kwargs)
     monkeypatch.setattr(f,"_archive_status",status)
+    # An inconclusive lookup must not evict a live lease or grant a second one.
+    assert assign(hub,2) is None
+    with hub.db.read_tx() as c:
+        assert c.execute("SELECT archive_id FROM finalization_dispatch WHERE actor_id=?",
+                         (IDS[2],)).fetchall()[0][0] == a
+    verdict.update(complete=True, current_verdict="REJECTED")
     assert assign(hub,2)["archive_id"]==b
     with hub.db.read_tx() as c:
         assert c.execute("SELECT count(*) FROM finalization_dispatch WHERE archive_id=?",(a,)).fetchone()[0]==0

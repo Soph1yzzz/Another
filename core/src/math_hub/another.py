@@ -166,18 +166,18 @@ def _composition_search_item(conn,r,scope,actor_id,scoped_trial_id,goal_ref,budg
         return None
     if goal_ref is not None and not conn.execute("SELECT 1 FROM v4_link WHERE goal_id=? AND goal_rev=? AND claim_id=? AND claim_version=?",(goal_ref["goal_id"],goal_ref["rev"],r["claim_id"],r["claim_version"])).fetchone():
         return None
-    ev=conn.execute("SELECT evidence_id,target_declaration,verdict,toolchain_version FROM verification_evidence WHERE claim_id=? AND claim_version=? AND artifact_id=? AND policy_version=4 ORDER BY created_at DESC,evidence_id DESC LIMIT 1",(r["claim_id"],r["claim_version"],r["artifact_id"])).fetchone()
+    ev=conn.execute("SELECT evidence_id,target_declaration FROM verification_evidence WHERE claim_id=? AND claim_version=? AND artifact_id=? AND policy_version=4 ORDER BY created_at DESC,evidence_id DESC LIMIT 1",(r["claim_id"],r["claim_version"],r["artifact_id"])).fetchone()
     item={
         "claim_id":r["claim_id"],"claim_version":r["claim_version"],"claim_ref":f"{r['claim_id']}@{r['claim_version']}",
         "claim_hash":r["claim_hash"],"artifact_id":r["artifact_id"],"content_hash":r["content_hash"],
         "import_line":"import HubDep_"+r["content_hash"],"title":r["title"],
         "target_declaration":ev["target_declaration"] if ev else None,
         "evidence_id":ev["evidence_id"] if ev else None,
-        "evidence_status":r["formal_status"] if r["claim_version"]==r["current_version"] else "STALE",
+        "evidence_status":"UNVERIFIED_CANDIDATE" if r["claim_version"]==r["current_version"] else "STALE",
         "advisory_only":True,"lean_typecheck_performed":False,
     }
-    # This is a search reference, not a current eligibility decision.
-    item["evidence_status"]="UNVERIFIED_CANDIDATE" if r["claim_version"]==r["current_version"] else "STALE"
+    if r["claim_hash"] is None:
+        item["claim_hash_unavailable"]=True
     return item
 
 
@@ -186,8 +186,18 @@ def _evidence_search_item(conn,r,scope,actor_id,scoped_trial_id,goal_ref,budget)
     if scope and scope.get("mine_only") and r["actor_id"]!=actor_id: return None
     if scoped_trial_id is not None and not conn.execute("SELECT 1 FROM v4_trial_ref WHERE trial_id=? AND ref_kind='strategy' AND ref_id=? AND role='RESULT'",(scoped_trial_id,r["outcome_id"])).fetchone():return None
     if goal_ref is not None and (r["goal_id"],r["goal_rev"])!=(goal_ref["goal_id"],goal_ref["rev"]): return None
-    objs=v4_graph._unresolved_objections(conn,"n.outcome_id=?",(r["outcome_id"],),budget)
     withdrawn_flag=v4_graph.withdrawn(conn,"outcome_id",r["outcome_id"])
+    first = budget.candidates == 1
+    try:
+        objs=v4_graph._unresolved_objections(conn,"n.outcome_id=?",(r["outcome_id"],),budget)
+    except TimeoutError:
+        # Only a first row that cannot fit even on a fresh page. Each
+        # charged note is unresolved. Never claim its ID list is complete.
+        if not first or budget.reason != "CANDIDATE_BUDGET_EXCEEDED" or budget.max_candidates < 2:
+            raise
+        return {"outcome_id":r["outcome_id"],"artifact_id":r["artifact_id"],
+                "scope_hash":r["scope_hash"],"disputed":True,"withdrawn":withdrawn_flag,
+                "truncated_to_ref":True,"objection_ids_truncated":True}
     item={
         "kind":"STRATEGY_OUTCOME","outcome_id":r["outcome_id"],"problem_id":r["problem_id"],
         "artifact_id":r["artifact_id"],"strategy":r["strategy"],"outcome":r["outcome"],
@@ -197,6 +207,31 @@ def _evidence_search_item(conn,r,scope,actor_id,scoped_trial_id,goal_ref,budget)
         "withdrawn":withdrawn_flag,"created_at":r["created_at"],
     }
     return item
+
+
+def _search_response(page):
+    if any(item.get("objection_ids_truncated") for item in page["results"]):
+        page.update(status="UNKNOWN", coverage="PARTIAL", budget_exceeded=True,
+                    budget_reason="CANDIDATE_BUDGET_EXCEEDED", objection_ids_truncated=True)
+    return page
+
+
+def _append_search_item(items, used, item, view):
+    # canonical_json uses compact arrays. Count both brackets once and one
+    # comma per additional record, without re-encoding the preceding records.
+    limit = 24576 - 2048
+    size = len(canonical_json(item).encode("utf-8"))
+    if size + 2 > limit:
+        keys = (("claim_id","claim_version","artifact_id","content_hash","evidence_status")
+                if view == "composition" else ("outcome_id","artifact_id","scope_hash","disputed","withdrawn"))
+        item = {k:item[k] for k in keys}
+        item["truncated_to_ref"] = True
+        size = len(canonical_json(item).encode("utf-8"))
+    total = used + size + (1 if items else 0)
+    if total > limit:
+        return None
+    items.append(item)
+    return total
 
 
 def _bounded_knowledge_search(conn,search,graph,view,problem_id,scope,actor_id,trial,goal_ref,query,limit,after,skip,high,st,q_fp,indexed,previous):
@@ -209,6 +244,7 @@ def _bounded_knowledge_search(conn,search,graph,view,problem_id,scope,actor_id,t
     budget.deadline=min(budget.deadline,conn.deadline)
     conn.set_progress_handler(lambda:int(time.monotonic()>budget.deadline),1000)
     result=[]
+    used=2
     has_more=True
     error=None
     last=after
@@ -249,13 +285,9 @@ def _bounded_knowledge_search(conn,search,graph,view,problem_id,scope,actor_id,t
                 if item is not None and skip:
                     skip-=1
                 elif item is not None:
-                    if len(canonical_json(item).encode("utf-8"))>22528:
-                        keys=("claim_id","claim_version","artifact_id","content_hash","evidence_status") if view=="composition" else ("outcome_id","artifact_id","scope_hash","disputed","withdrawn")
-                        item={k:item[k] for k in keys}
-                        item["truncated_to_ref"]=True
-                    if len(canonical_json(result+[item]).encode("utf-8"))>22528:
+                    used=_append_search_item(result,used,item,view)
+                    if used is None:
                         has_more=True;break
-                    result.append(item)
             # Advance only after this candidate is fully checked or skipped.
             # Never lose a row when the time/byte/objection budget interrupts.
             last=[raw["created_at"],raw["search_id"]]
@@ -286,7 +318,7 @@ def _bounded_knowledge_search(conn,search,graph,view,problem_id,scope,actor_id,t
     if error:
         response["budget_exceeded"]=error!="SEARCH_INDEX_UNAVAILABLE"
         response["budget_reason"]=error
-    return response
+    return _search_response(response)
 
 
 class SearchBudgetExceeded(ConflictError):
@@ -495,7 +527,7 @@ def search_research_knowledge(svc, *, query, problem_id=None, limit=20, offset=0
         budget_reason=None
         has_more=False
         consumed=0
-        limit_bytes=24576
+        used=2
         # Resume after the last consumed raw row, including filtered-out rows.
         # Both views order by descending time and ascending ID.
         seek_args = (after[0],after[0],after[1]) if after else ()
@@ -504,8 +536,10 @@ def search_research_knowledge(svc, *, query, problem_id=None, limit=20, offset=0
             if view=="composition":
                 rows=conn.execute(
                     """SELECT a.artifact_id,a.problem_id,a.claim_id,a.claim_version,a.title,a.content_hash,
-                              c.version AS current_version,c.content_hash AS claim_hash,c.formal_status,
-                              c.formal_statement,a.actor_id,a.created_at
+                              c.version AS current_version,a.actor_id,a.created_at,
+                              CASE WHEN a.claim_version=c.version THEN c.content_hash ELSE
+                                (SELECT r.content_hash FROM claim_revisions r
+                                 WHERE r.claim_id=a.claim_id AND r.version=a.claim_version) END AS claim_hash
                        FROM artifacts a JOIN claims c ON c.claim_id=a.claim_id
                        WHERE a.kind='lean_proof' AND """ + ("a.problem_id=?" if problem_id is not None else "1=1")
                        + (" AND (a.created_at < ? OR (a.created_at = ? AND a.artifact_id > ?))" if after else "") + """
@@ -513,18 +547,7 @@ def search_research_knowledge(svc, *, query, problem_id=None, limit=20, offset=0
                        ORDER BY a.created_at DESC,a.artifact_id LIMIT ? OFFSET ?""",
                     ((problem_id,) if problem_id is not None else ())+seek_args+(query,query,query,limit+1,offset),
                 ).fetchall()
-                has_more=len(rows)>limit
-                for r in rows[:limit]:
-                    budget.add_candidate()
-                    consumed+=1
-                    item=_composition_search_item(conn,r,scope,actor_id,scoped_trial_id,goal_ref,budget)
-                    if item is None:continue
-                    if len(canonical_json(item).encode("utf-8"))>limit_bytes-2048:
-                        item={k:item[k] for k in ("claim_id","claim_version","artifact_id","content_hash","evidence_status")}
-                        item["truncated_to_ref"]=True
-                    if len(canonical_json(results+[item]).encode("utf-8"))>limit_bytes-2048:
-                        consumed-=1;has_more=True;break
-                    results.append(item)
+                render=_composition_search_item
             else:
                 # evidence view (or legacy with scope/cursor): includes v4_failure_scope or LEGACY_UNSCOPED and unresolved objections.
                 rows=conn.execute(
@@ -540,18 +563,18 @@ def search_research_knowledge(svc, *, query, problem_id=None, limit=20, offset=0
                        ORDER BY s.created_at DESC,s.outcome_id LIMIT ? OFFSET ?""",
                     ((problem_id,) if problem_id is not None else ())+seek_args+(query,query,query,limit+1,offset),
                 ).fetchall()
-                has_more=len(rows)>limit
-                for r in rows[:limit]:
-                    budget.add_candidate()
-                    consumed+=1
-                    item=_evidence_search_item(conn,r,scope,actor_id,scoped_trial_id,goal_ref,budget)
-                    if item is None:continue
-                    if len(canonical_json(item).encode("utf-8"))>limit_bytes-2048:
-                        item={k:item[k] for k in ("outcome_id","artifact_id","scope_hash","disputed","withdrawn")}
-                        item["truncated_to_ref"]=True
-                    if len(canonical_json(results+[item]).encode("utf-8"))>limit_bytes-2048:
-                        consumed-=1;has_more=True;break
-                    results.append(item)
+                render=_evidence_search_item
+            has_more=len(rows)>limit
+            for r in rows[:limit]:
+                budget.add_candidate()
+                item=render(conn,r,scope,actor_id,scoped_trial_id,goal_ref,budget)
+                if item is not None:
+                    used=_append_search_item(results,used,item,view)
+                    if used is None:
+                        has_more=True;break
+                # Only fully examined rows can advance the cursor. In particular,
+                # an interrupted objection check must resume at the same row.
+                consumed+=1
         except TimeoutError as exc:
             budget_exceeded=True
             budget_reason=str(exc)
@@ -563,9 +586,7 @@ def search_research_knowledge(svc, *, query, problem_id=None, limit=20, offset=0
             conn.set_progress_handler(None,0)
 
         if budget_exceeded:
-            results=[]
             has_more=True
-            consumed=0
         if has_more and consumed:
             last = rows[consumed-1]
             last_key = [last["created_at"], last["artifact_id" if view=="composition" else "outcome_id"]]
@@ -577,9 +598,10 @@ def search_research_knowledge(svc, *, query, problem_id=None, limit=20, offset=0
         }
         if budget_exceeded:
             resp["status"]="UNKNOWN"
+            resp["coverage"]="PARTIAL"
             resp["budget_exceeded"]=True
             resp["budget_reason"]=budget_reason
-        return resp
+        return _search_response(resp)
 
 def get_verification_profile(svc, *, claim_id, artifact_id):
     from . import research_cycle

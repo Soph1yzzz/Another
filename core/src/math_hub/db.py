@@ -119,7 +119,7 @@ class HubDatabase:
 
     @contextmanager
     def prepared_write_tx(self, prepare, publish, *, retries=1, require_prepared=False,
-                          conflict="NEXT_SNAPSHOT_CHANGED", retry_spread_ms=0):
+                          conflict="NEXT_SNAPSHOT_CHANGED", retry_spread_ms=0, read_until=None):
         """Speculatively prepare advisory data without holding the writer lock.
 
         A version change discards all prepared results. After bounded retry,
@@ -128,10 +128,22 @@ class HubDatabase:
         conn = self._connect()
         started=time.monotonic(); prep_s=wait_s=0.0; discarded=0; acquired=None; committed=False
         try:
-            for attempt in range(retries + 1):
+            attempt = 0
+            while True:
                 # Desynchronize competing readers after rollback, outside any
                 # transaction. Only preparation repeats, never a mutation.
-                if attempt and retry_spread_ms:
+                if attempt and read_until is not None and require_prepared:
+                    # Only speculative reads. After rollback no lock or snapshot is held.
+                    # Next already reserves commit and response outside read_until.
+                    # Let one fresh read use a quieter interval after a slow first
+                    # snapshot. Later retries must fit an observed average pass.
+                    left = read_until - time.monotonic()
+                    mean = prep_s / attempt
+                    delay = min(0.35, 0.025 * attempt, mean)
+                    if left <= delay or (attempt > 1 and left - delay <= mean):
+                        break
+                    time.sleep(delay)
+                elif attempt and retry_spread_ms:
                     time.sleep(secrets.randbelow(retry_spread_ms * attempt) / 1000)
                 before = conn.execute("PRAGMA data_version").fetchone()[0]
                 conn.execute("PRAGMA query_only=ON")
@@ -152,7 +164,10 @@ class HubDatabase:
                 discarded+=1
                 conn.rollback()
                 acquired=None
-            else:
+                attempt+=1
+                if attempt>retries and (read_until is None or not require_prepared):
+                    break
+            if acquired is None:
                 if require_prepared:
                     from .models import ConflictError
                     raise ConflictError(f"{conflict}: no mutation made; check keyed receipt before retry")
