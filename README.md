@@ -50,6 +50,6 @@ Give an assistant with local terminal access this request.
 
 > Set up https://github.com/Soph1yzzz/Another in a new folder. Follow AGENTS.md and INSTALL.md. First run the isolated demo to save a note and read it back. Let me choose the chat client and confirm before changing its settings.
 
-The demo uses Windows and Python 3.11. Chat integration depends on the client's MCP support. The Lean environment requires separate setup.
+The demo uses Windows, Python 3.11 and the cryptography package. Chat integration depends on the client's MCP support. The Lean environment requires separate setup.
 
-v1.1.2 · [License and attribution](LICENSE)
+v1.2.0 · [License and attribution](LICENSE)

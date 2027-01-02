@@ -2,6 +2,16 @@
 
 Use a private folder on Windows and Python 3.11. Run the commands from the repository root in PowerShell. Each checkout owns its workspace. Do not use a shared or synced directory.
 
+## Python dependency
+
+Install the cryptography package in the same Python 3.11 environment used by Core and its MCP launchers. The release checks used cryptography 48.0.0.
+
+```powershell
+py -3.11 -m pip install cryptography
+```
+
+For an existing workspace, read the [1.2 upgrade and rollback notes](docs/upgrade-1.2.md) before switching versions.
+
 ## Test before installing
 
 ```powershell
